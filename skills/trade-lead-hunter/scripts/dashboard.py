@@ -1,23 +1,28 @@
 #!/usr/bin/env python3
 """Local Chinese web CRM & outreach dashboard (stdlib only, localhost only).
 
-  python dashboard.py                    # serves ./trade-leads on http://127.0.0.1:8765
+  python dashboard.py                    # serves unified data_root on http://127.0.0.1:8765
   python dashboard.py --root D:/work/trade-leads --port 9000 --no-browser
 
-Full visual CRM: create campaigns, add/import/batch-edit/delete leads, switch between table and
-sales Kanban pipeline, run independent email DNS/MX verification, fetch/import inbox replies with
-buyer intent recognition, create/review/edit outreach drafts, edit campaign profile, manage
-suppression list and export CSV. Sending email is deliberately NOT possible from the dashboard.
+Full visual CRM: unified data directory with AI assistant, create/switch/import campaigns,
+removable onboarding demo campaign, add/import (Chinese headers + Excel TSV + 3-row preview +
+column mapping + per-row error report)/batch-edit/delete leads, table + Sales Kanban pipeline,
+independent email domain MX checks, inbox reply & intent recognition, separate manual inquiry-reply
+drafts vs cold outreach drafts, profile editor, suppression list and exact filtered CSV export.
+Sending email is deliberately NOT possible from the dashboard - use send.py.
 """
 from __future__ import annotations
 
 import argparse
 import base64
 import csv
+import email.message
 import io
 import json
+import os
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import webbrowser
@@ -27,17 +32,20 @@ from urllib.parse import parse_qs, quote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (EMAIL_CHECKS, FIELDS, REPLY_INTENTS, SKILL_DIR, STATUSES,  # noqa: E402
-                     Campaign, int_range, now, slug, split_list, upsert)
+                     Campaign, get_data_root, int_range, load_app_config, now,
+                     register_recent_root, set_data_root, slug, split_list, upsert)
 import inbox as inbox_mod  # noqa: E402
 import leads as leads_mod  # noqa: E402
 import send as send_mod  # noqa: E402
 import verify_emails as verify_mod  # noqa: E402
 
 HTML_FILE = Path(__file__).resolve().parent / "dashboard.html"
-NAME_RE = re.compile(r"^[\w\-. ]{1,80}$", re.UNICODE)
+NAME_RE = re.compile(r"^[\w\-. ()（）]{1,80}$", re.UNICODE)
 DRAFT_RE = re.compile(r"^[\w\-.@]{1,120}\.md$", re.UNICODE)
 REPLY_ID_RE = re.compile(r"^[\w\-.@]{1,140}$", re.UNICODE)
 EDITABLE = [f for f in FIELDS if f not in ("id", "domain", "created_at", "updated_at")]
+DEMO_NAME = "示例项目-虚构海外买家（可一键清除）"
+DEMO_MARKER = ".demo_campaign"
 LOCK = threading.Lock()
 
 
@@ -53,8 +61,37 @@ def campaigns(root: Path) -> list[str]:
     return sorted(p.name for p in root.iterdir() if p.is_dir() and (p / "leads.csv").exists())
 
 
+def discover_other_roots(active_root: Path) -> list[dict]:
+    """Find other local trade-leads directories (e.g. from older versions or other workspaces)."""
+    active_resolved = active_root.resolve()
+    cfg = load_app_config()
+    candidates: list[Path] = []
+    for raw in (cfg.get("recent_roots") or []):
+        if isinstance(raw, str) and raw.strip():
+            candidates.append(Path(raw))
+    candidates.append(Path.cwd() / "trade-leads")
+    repo_tl = SKILL_DIR.parent.parent / "trade-leads"
+    candidates.append(repo_tl)
+
+    seen = {str(active_resolved).lower()}
+    out = []
+    for cand in candidates:
+        try:
+            r = cand.resolve()
+        except Exception:
+            continue
+        key = str(r).lower()
+        if key in seen or not r.exists() or not r.is_dir():
+            continue
+        seen.add(key)
+        cs = campaigns(r)
+        if cs:
+            out.append({"path": str(r), "campaigns": cs})
+    return out
+
+
 def get_campaign(root: Path, name: str | None) -> Campaign:
-    if not name or not NAME_RE.match(name) or name in (".", "..") or name not in campaigns(root):
+    if not name or not NAME_RE.match(name) or name in (".", "..") or ".." in name or name not in campaigns(root):
         raise ApiError(404, f"项目不存在: {name}")
     return Campaign(root / name)
 
@@ -69,6 +106,7 @@ def stats(c: Campaign) -> dict:
     return {
         "total": len(rows),
         "with_email": sum(1 for r in rows if r["emails"]),
+        "domain_mx_ready": sum(1 for r in rows if r.get("email_check") == "valid"),
         "verified_valid": sum(1 for r in rows if r.get("email_check") == "valid"),
         "by_status": count("status"),
         "by_grade": count("grade"),
@@ -80,6 +118,8 @@ def stats(c: Campaign) -> dict:
         "sent_today": sum(1 for r in log if r["date"] == send_mod.today()),
         "replies_total": len(replies),
         "positive_replies": sum(1 for r in replies if r.get("intent") in pos_intents),
+        "is_demo": (c.dir / DEMO_MARKER).exists(),
+        "campaign_dir": str(c.dir),
     }
 
 
@@ -88,17 +128,24 @@ def drafts_info(c: Campaign) -> list[dict]:
     log = send_mod.read_log(c)
     suppressed = c.suppressed()
     verified_map = send_mod.load_verified_map(c)
-    out, seen_to = [], set()
+    out = []
+    seen_by_kind: dict[str, set[str]] = {"cold": set(), "reply": set()}
     for p in sorted(c.drafts.glob("*.md")):
         meta, body = send_mod.parse_draft(p)
+        kind = "reply" if send_mod.is_reply_draft(meta) else "cold"
         errs, warns = send_mod.validate(p, meta, body, leads, log, suppressed, verified_map)
         to = meta.get("to", "").lower()
-        if to and to in seen_to:
+        if to and to in seen_by_kind[kind]:
             errs.append(f"本批次中已有另一封草稿发给 {meta['to']}")
-        seen_to.add(to)
-        out.append({"name": p.name, "to": meta.get("to", ""), "subject": meta.get("subject", ""),
-                    "lead_id": meta.get("lead_id", ""), "followup": meta.get("followup", "0"),
-                    "errors": errs, "warnings": warns, "words": len(re.findall(r"\w+", body))})
+        if to and not errs:
+            seen_by_kind[kind].add(to)
+        out.append({
+            "name": p.name, "kind": kind, "to": meta.get("to", ""),
+            "subject": meta.get("subject", ""), "lead_id": meta.get("lead_id", ""),
+            "followup": meta.get("followup", "0"), "reply_to_id": meta.get("reply_to_id", ""),
+            "in_reply_to": meta.get("in_reply_to", ""),
+            "errors": errs, "warnings": warns, "words": len(re.findall(r"\w+", body)),
+        })
     return out
 
 
@@ -123,6 +170,122 @@ def _validate_field(k: str, v: str) -> str:
         except ValueError:
             raise ApiError(400, "分数必须是 0-100 的数字")
     return v
+
+
+def filter_leads_for_query(rows: list[dict], q: dict) -> list[dict]:
+    """Exact same filter & sort semantics as the frontend table view."""
+    kw = (q.get("kw") or "").strip().lower()
+    g = (q.get("grade") or "").strip()
+    s = (q.get("status") or "").strip()
+    ec = (q.get("email_check") or "").strip()
+    it = (q.get("reply_intent") or "").strip()
+    country = (q.get("country") or "").strip()
+    has_email = (q.get("has_email") or "").lower() in ("1", "true", "yes")
+
+    out = []
+    for r in rows:
+        if kw:
+            blob = " ".join(r.get(k, "") for k in ("company", "emails", "website", "notes", "city", "description", "reply_summary")).lower()
+            if kw not in blob:
+                continue
+        if g:
+            if g == "-":
+                if r.get("grade"):
+                    continue
+            else:
+                allowed_g = set(g.upper().split(","))
+                if r.get("grade", "").upper() not in allowed_g:
+                    continue
+        if s and r.get("status") not in set(s.split(",")):
+            continue
+        if ec:
+            if ec == "-":
+                if r.get("email_check"):
+                    continue
+            elif r.get("email_check") not in set(ec.split(",")):
+                continue
+        if it and r.get("reply_intent") not in set(it.split(",")):
+            continue
+        if country and r.get("country") != country:
+            continue
+        if has_email and not r.get("emails"):
+            continue
+        out.append(r)
+
+    sort_k = q.get("sort_k") or ""
+    if sort_k in FIELDS:
+        rev = (q.get("sort_d") or "-1") == "-1"
+        if sort_k == "score":
+            out.sort(key=lambda r: float(r.get("score") or -1), reverse=rev)
+        else:
+            out.sort(key=lambda r: r.get(sort_k) or "", reverse=rev)
+    return out
+
+
+def seed_demo_campaign(root: Path) -> str:
+    """Create a clearly marked fictional demo campaign so first-time users can practice safely."""
+    c = Campaign(root / DEMO_NAME)
+    c.ensure()
+    (c.dir / DEMO_MARKER).write_text("fictional demo campaign - safe to delete\n", encoding="utf-8")
+    c.profile.write_text(
+        "# [虚构演示项目] 商用 LED 面板灯 · 欧洲批发商开发\n\n"
+        "> 说明：本项目所有公司、域名与来信均为虚构示例数据（.example 保留域名），仅供熟悉界面操作，可随时点击顶部按钮一键清除。\n\n"
+        "## 产品\n- 品类：UGR<19 防眩光商用 LED 面板灯（600x600 / 620x620mm）\n"
+        "- 认证：CE / ENEC / RoHS，起订量 300 片，交期 25 天\n",
+        encoding="utf-8",
+    )
+    ts = now()
+    demo_rows = [
+        {"id": "northwind-light.example.de", "company": "[示例] Northwind Lighting Demo GmbH",
+         "website": "https://northwind-light.example.de", "domain": "northwind-light.example.de",
+         "country": "Germany", "city": "Munich", "category": "importer / wholesaler",
+         "emails": "purchasing@northwind-light.example.de", "email_check": "valid",
+         "email_check_detail": "purchasing@northwind-light.example.de:valid(企业域名具备MX收信配置)",
+         "phones": "+49 89 0000100", "source": "web_search", "verified": "site",
+         "score": "86", "grade": "A", "status": "replied",
+         "score_reason": "[示例] 德国商用照明批发商，采购亚洲 OEM 面板灯",
+         "hook": "刚发布 2026 办公照明改造目录"},
+        {"id": "contoso-led.example.pl", "company": "[示例] Contoso LED Hurtownia Sp. z o.o.",
+         "website": "https://contoso-led.example.pl", "domain": "contoso-led.example.pl",
+         "country": "Poland", "city": "Warsaw", "category": "distributor",
+         "emails": "info@contoso-led.example.pl", "email_check": "valid",
+         "phones": "+48 22 0000200", "source": "google_maps", "verified": "site",
+         "score": "78", "grade": "B", "status": "drafted",
+         "score_reason": "[示例] 波兰区域分销商，有 2 家线下展厅",
+         "hook": "展厅主推 600x600 商业工程灯具"},
+        {"id": "fabrikam-oem.example.de", "company": "[示例] Fabrikam Leuchtenwerk (同行工厂排除演示)",
+         "website": "https://fabrikam-oem.example.de", "domain": "fabrikam-oem.example.de",
+         "country": "Germany", "city": "Cologne", "category": "manufacturer",
+         "emails": "info@fabrikam-oem.example.de", "source": "web_search", "verified": "site",
+         "score": "28", "grade": "D", "status": "skip",
+         "score_reason": "[示例] 自有灯具生产工厂（同行竞争对手，自动排除）"},
+    ]
+    rows = []
+    for item in demo_rows:
+        r = {k: "" for k in FIELDS}
+        r.update(item)
+        r["created_at"] = r["updated_at"] = ts
+        rows.append(r)
+    c.save(rows)
+    (c.drafts / "contoso-led.example.pl.md").write_text(
+        "---\nto: info@contoso-led.example.pl\nlead_id: contoso-led.example.pl\n"
+        "subject: [Demo] UGR<19 600x600 LED panels for Contoso LED showroom\nfollowup: 0\n---\n"
+        "Hi Contoso LED team,\n\n"
+        "I noticed your Warsaw showroom focuses on 600x600 commercial ceiling fixtures for office contractors.\n\n"
+        "We manufacture ENEC & CE certified UGR<19 flicker-free LED panels with private-label boxes at a 300-piece MOQ and 25-day lead time.\n\n"
+        "Would our 2026 distributor price list be useful for your purchasing review?\n\n"
+        "Best regards,\nDemo Exporter\n",
+        encoding="utf-8",
+    )
+    m = email.message.EmailMessage()
+    m["From"] = "Markus Demo <purchasing@northwind-light.example.de>"
+    m["To"] = "sales@demo-exporter.example"
+    m["Subject"] = "Re: [Demo] 620x620 LED panels"
+    m["Date"] = "Sat, 19 Dec 2026 11:00:00 +0100"
+    m["Message-ID"] = "<demo-reply-1@northwind-light.example.de>"
+    m.set_content("Hello,\n[虚构询盘演示] Please send your FOB price list and MOQ for 620x620mm UGR<19 panels.\nThanks, Markus")
+    inbox_mod.process_messages(c, [m.as_bytes()], self_email="sales@demo-exporter.example")
+    return DEMO_NAME
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -198,8 +361,11 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---------- GET api ----------
     def get_api_meta(self, q):
+        cs = campaigns(self.root)
+        demos = [n for n in cs if (self.root / n / DEMO_MARKER).exists()]
         return {
-            "root": str(self.root.resolve()), "campaigns": campaigns(self.root),
+            "root": str(self.root.resolve()), "campaigns": cs, "demo_campaigns": demos,
+            "other_roots": discover_other_roots(self.root),
             "fields": FIELDS, "editable": EDITABLE, "statuses": STATUSES,
             "email_checks": [x for x in EMAIL_CHECKS if x],
             "reply_intents": [x for x in REPLY_INTENTS if x],
@@ -215,7 +381,7 @@ class Handler(BaseHTTPRequestHandler):
         c = get_campaign(self.root, q.get("c"))
         lid = q.get("id", "")
         p = c.pages / f"{lid}.txt"
-        if not NAME_RE.match(lid) or not p.exists():
+        if not NAME_RE.match(lid) or ".." in lid or not p.exists():
             return {"text": ""}
         return {"text": p.read_text(encoding="utf-8", errors="replace")[:60000]}
 
@@ -225,7 +391,7 @@ class Handler(BaseHTTPRequestHandler):
     def get_api_draft(self, q):
         c = get_campaign(self.root, q.get("c"))
         name = q.get("name", "")
-        if not DRAFT_RE.match(name) or not (c.drafts / name).exists():
+        if not DRAFT_RE.match(name) or ".." in name or not (c.drafts / name).exists():
             raise ApiError(404, "草稿不存在")
         return {"name": name, "content": (c.drafts / name).read_text(encoding="utf-8-sig")}
 
@@ -251,25 +417,75 @@ class Handler(BaseHTTPRequestHandler):
 
     def get_api_export(self, q):
         c = get_campaign(self.root, q.get("c"))
-        rows = c.load()
-        if q.get("grade"):
-            g = set(q["grade"].upper().split(","))
-            rows = [r for r in rows if r["grade"].upper() in g]
-        if q.get("status"):
-            s = set(q["status"].split(","))
-            rows = [r for r in rows if r["status"] in s]
-        if q.get("email_check"):
-            ec = set(q["email_check"].split(","))
-            rows = [r for r in rows if r.get("email_check") in ec]
+        rows = c.load() if q.get("all") == "1" else filter_leads_for_query(c.load(), q)
         buf = io.StringIO()
         w = csv.DictWriter(buf, fieldnames=FIELDS, extrasaction="ignore")
         w.writeheader()
         w.writerows(rows)
+        suffix = "all" if q.get("all") == "1" else "filtered"
         self.send_bytes(("\ufeff" + buf.getvalue()).encode("utf-8"), "text/csv; charset=utf-8",
-                        f"{c.dir.name}_leads.csv")
+                        f"{c.dir.name}_{suffix}_leads.csv")
         return None
 
     # ---------- POST api ----------
+    def post_api_root_switch(self, q):
+        raw = str(self.body_json().get("path", "")).strip()
+        if not raw:
+            raise ApiError(400, "请输入数据目录路径")
+        p = Path(raw).expanduser().resolve()
+        # If user selected an individual campaign folder (containing leads.csv), switch to its parent root
+        selected_camp = ""
+        if (p / "leads.csv").exists():
+            selected_camp = p.name
+            p = p.parent
+        p.mkdir(parents=True, exist_ok=True)
+        Handler.root = set_data_root(p)
+        return {"ok": True, "root": str(Handler.root), "campaigns": campaigns(Handler.root),
+                "selected": selected_camp}
+
+    def post_api_root_import_legacy(self, q):
+        src_raw = str(self.body_json().get("source_root", "")).strip()
+        if not src_raw:
+            raise ApiError(400, "缺少旧数据目录路径")
+        src = Path(src_raw).resolve()
+        if not src.exists() or not src.is_dir():
+            raise ApiError(404, f"目录不存在: {src}")
+        self.root.mkdir(parents=True, exist_ok=True)
+        imported = []
+        for name in campaigns(src):
+            dest = self.root / name
+            if not dest.exists():
+                shutil.copytree(src / name, dest)
+                imported.append(name)
+        return {"ok": True, "imported": imported, "campaigns": campaigns(self.root)}
+
+    def post_api_root_open(self, q):
+        camp = str(self.body_json().get("campaign") or "").strip()
+        target = (self.root / camp) if (camp and NAME_RE.match(camp) and (self.root / camp).exists()) else self.root
+        target.mkdir(parents=True, exist_ok=True)
+        try:
+            if os.name == "nt":
+                os.startfile(str(target))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(target)])
+            else:
+                subprocess.Popen(["xdg-open", str(target)])
+        except Exception as e:
+            raise ApiError(500, f"无法打开资源管理器：{e}")
+        return {"ok": True, "opened": str(target)}
+
+    def post_api_demo_create(self, q):
+        name = seed_demo_campaign(self.root)
+        return {"ok": True, "name": name, "campaigns": campaigns(self.root)}
+
+    def post_api_demo_delete(self, q):
+        name = str(self.body_json().get("name") or DEMO_NAME).strip()
+        c = get_campaign(self.root, name)
+        if not (c.dir / DEMO_MARKER).exists():
+            raise ApiError(400, "仅允许通过此接口清除带有示例标记的演示项目")
+        shutil.rmtree(c.dir)
+        return {"ok": True, "campaigns": campaigns(self.root)}
+
     def post_api_campaign_create(self, q):
         name = str(self.body_json().get("name", "")).strip()
         if not name or not NAME_RE.match(name) or name in (".", "..") or ".." in name:
@@ -288,8 +504,14 @@ class Handler(BaseHTTPRequestHandler):
         row = next((r for r in rows if r["id"] == lid), None)
         if not row:
             raise ApiError(404, f"客户不存在: {lid}")
-        for k, v in changes.items():
-            row[k] = _validate_field(k, v)
+        validated = {k: _validate_field(k, v) for k, v in changes.items()}
+        # Write suppression list FIRST when marked unsubscribed
+        if validated.get("status") == "unsubscribed" or validated.get("reply_intent") == "unsubscribe":
+            emails_val = validated.get("emails", row.get("emails", ""))
+            if emails_val:
+                c.add_suppression(emails_val)
+            validated.setdefault("status", "unsubscribed")
+        row.update(validated)
         row["updated_at"] = now()
         c.save(rows)
         return row
@@ -310,50 +532,55 @@ class Handler(BaseHTTPRequestHandler):
         row = next(r for r in rows if r["id"] == lid)
         return {"ok": True, "id": lid, "result": res, "lead": row}
 
+    def post_api_lead_import_preview(self, q):
+        get_campaign(self.root, q.get("c"))
+        data = self.body_json()
+        text = str(data.get("content", ""))
+        fmt = str(data.get("format", "auto")).lower()
+        col_map = data.get("column_map") if isinstance(data.get("column_map"), dict) else None
+        try:
+            parsed = leads_mod.parse_import_text(text, fmt=fmt, column_map=col_map)
+        except Exception as e:
+            raise ApiError(400, f"解析失败：{e}")
+        return {
+            "format": parsed["format"],
+            "delimiter_name": parsed["delimiter_name"],
+            "headers": parsed["headers"],
+            "mapping": parsed["mapping"],
+            "has_identity_col": parsed["has_identity_col"],
+            "preview_rows": parsed["preview_rows"],
+            "total_rows": len(parsed["records"]),
+        }
+
     def post_api_lead_import(self, q):
         c = get_campaign(self.root, q.get("c"))
         data = self.body_json()
-        text = str(data.get("content", "")).lstrip("\ufeff").strip()
-        fmt = str(data.get("format", "csv")).lower()
+        text = str(data.get("content", ""))
+        fmt = str(data.get("format", "auto")).lower()
+        col_map = data.get("column_map") if isinstance(data.get("column_map"), dict) else None
         default_source = str(data.get("source") or "manual_import").strip()
         default_country = str(data.get("country") or "").strip()
-        if not text:
+        if not text.strip():
             raise ApiError(400, "导入内容为空")
         try:
-            if fmt in ("json", "jsonl") or text[0] in "[{":
-                if text[0] == "[":
-                    raw_recs = json.loads(text)
-                else:
-                    raw_recs = [json.loads(line) for line in text.splitlines() if line.strip()]
-            else:
-                raw_recs = list(csv.DictReader(io.StringIO(text)))
+            parsed = leads_mod.parse_import_text(text, fmt=fmt, column_map=col_map)
         except Exception as e:
-            raise ApiError(400, f"解析失败：{e}")
+            raise ApiError(400, f"文件格式解析失败：{e}")
+        if not parsed["headers"]:
+            raise ApiError(400, "未检测到有效表头或数据行")
+        if not parsed["has_identity_col"]:
+            raise ApiError(
+                400,
+                f"未能识别“公司名称”或“官网”列（当前首行表头：{', '.join(parsed['headers'][:8])}）。"
+                f"请先点击“解析预览”匹配列，或将首行表头改为“公司名称,官网,国家,邮箱”。",
+            )
+        if not parsed["records"]:
+            raise ApiError(400, "除表头外没有可导入的数据行")
 
         rows = c.load()
-        st = {"added": 0, "merged": 0, "unchanged": 0, "skipped": 0}
-        for rec in raw_recs:
-            if not isinstance(rec, dict):
-                st["skipped"] += 1
-                continue
-            norm = {}
-            for k, v in rec.items():
-                if k is None:
-                    continue
-                key = leads_mod.ALIASES.get(k.strip().lower(), k.strip().lower())
-                if isinstance(v, list):
-                    v = ";".join(map(str, v))
-                if key in EDITABLE and v not in (None, ""):
-                    norm[key] = str(v).strip()
-            if default_source and not norm.get("source"):
-                norm["source"] = default_source
-            if default_country and not norm.get("country"):
-                norm["country"] = default_country
-            if not norm.get("company") and not norm.get("website"):
-                st["skipped"] += 1
-                continue
-            _, res = upsert(rows, norm)
-            st[res] += 1
+        st = leads_mod.import_parsed_records(
+            rows, parsed, default_source=default_source, default_country=default_country,
+        )
         c.save(rows)
         st["total"] = len(rows)
         return st
@@ -375,10 +602,15 @@ class Handler(BaseHTTPRequestHandler):
             changes = {k: _validate_field(k, v) for k, v in (data.get("changes") or {}).items()}
             if not changes:
                 raise ApiError(400, "未指定修改内容")
+            mark_unsub = (changes.get("status") == "unsubscribed" or changes.get("reply_intent") == "unsubscribe")
             affected = 0
             for r in rows:
                 if r["id"] in ids:
+                    if mark_unsub and r.get("emails"):
+                        c.add_suppression(r["emails"])
                     r.update(changes)
+                    if mark_unsub:
+                        r["status"] = "unsubscribed"
                     r["updated_at"] = now()
                     affected += 1
             c.save(rows)
@@ -400,12 +632,29 @@ class Handler(BaseHTTPRequestHandler):
     def post_api_draft_create(self, q):
         c = get_campaign(self.root, q.get("c"))
         data = self.body_json()
+        kind = str(data.get("kind") or "cold").strip().lower()
+        if kind not in ("cold", "reply"):
+            raise ApiError(400, "草稿类型无效（仅支持 cold 或 reply）")
         lead_id = str(data.get("lead_id") or "").strip()
         to = str(data.get("to") or "").strip()
         subject = str(data.get("subject") or "").strip()
         body = str(data.get("body") or "").strip()
         followup = int(data.get("followup") or 0)
-        base_name = str(data.get("name") or lead_id or slug(to.split("@")[0] if to else "draft")).strip()
+        reply_to_id = str(data.get("reply_to_id") or "").strip()
+        in_reply_to = str(data.get("in_reply_to") or "").strip()
+
+        rows = c.load()
+        lead = next((r for r in rows if r["id"] == lead_id), None) if lead_id else None
+        if lead and lead.get("status") in ("unsubscribed", "bounced"):
+            raise ApiError(400, f"该客户状态为“{lead['status']}”，受退订/退信保护，不能创建发信草稿")
+        if not to and lead and lead.get("emails"):
+            to = split_list(lead["emails"])[0]
+        if to and send_mod.is_suppressed(to, c.suppressed()):
+            raise ApiError(400, f"收件邮箱 {to} 已在退订/黑名单中，不能创建发信草稿")
+
+        prefix = "reply_" if kind == "reply" else ""
+        default_stem = prefix + (lead_id or slug(to.split("@")[0] if to else "draft"))
+        base_name = str(data.get("name") or default_stem).strip()
         if not base_name.endswith(".md"):
             base_name += ".md"
         if not DRAFT_RE.match(base_name) or ".." in base_name:
@@ -419,30 +668,30 @@ class Handler(BaseHTTPRequestHandler):
                 idx += 1
             base_name = f"{stem}_{idx}.md"
             target = c.drafts / base_name
-        if not to and lead_id:
-            lead = next((r for r in c.load() if r["id"] == lead_id), None)
-            if lead and lead.get("emails"):
-                to = split_list(lead["emails"])[0]
-        content = (
-            f"---\nto: {to}\nlead_id: {lead_id}\nsubject: {subject or 'Inquiry'}\nfollowup: {followup}\n---\n"
-            + (body or "Hi team,\n\n\n\nBest regards,\n")
-            + "\n"
-        )
+
+        headers = [f"to: {to}", f"lead_id: {lead_id}", f"subject: {subject or 'Inquiry'}"]
+        if kind == "reply":
+            headers.insert(0, "kind: reply")
+            if reply_to_id:
+                headers.append(f"reply_to_id: {reply_to_id}")
+            if in_reply_to:
+                headers.append(f"in_reply_to: {in_reply_to}")
+        else:
+            headers.append(f"followup: {followup}")
+
+        content = "---\n" + "\n".join(headers) + "\n---\n" + (body or "Hi team,\n\n\n\nBest regards,\n") + "\n"
         target.write_text(content, encoding="utf-8")
-        if lead_id:
-            rows = c.load()
-            lead = next((r for r in rows if r["id"] == lead_id), None)
-            if lead and lead["status"] in ("new", "enriched", "scored"):
-                lead["status"] = "drafted"
-                lead["updated_at"] = now()
-                c.save(rows)
-        return {"ok": True, "name": base_name}
+        if lead and kind == "cold" and lead["status"] in ("new", "enriched", "scored"):
+            lead["status"] = "drafted"
+            lead["updated_at"] = now()
+            c.save(rows)
+        return {"ok": True, "name": base_name, "kind": kind}
 
     def post_api_draft(self, q):
         c = get_campaign(self.root, q.get("c"))
         data = self.body_json()
         name, content = data.get("name", ""), data.get("content", "")
-        if not DRAFT_RE.match(name) or not (c.drafts / name).exists():
+        if not DRAFT_RE.match(name) or ".." in name or not (c.drafts / name).exists():
             raise ApiError(404, "草稿不存在")
         if not content.startswith("---"):
             raise ApiError(400, "草稿必须以 --- 开头的头信息（to / subject）开始")
@@ -452,7 +701,7 @@ class Handler(BaseHTTPRequestHandler):
     def post_api_draft_delete(self, q):
         c = get_campaign(self.root, q.get("c"))
         name = self.body_json().get("name", "")
-        if not DRAFT_RE.match(name) or not (c.drafts / name).exists():
+        if not DRAFT_RE.match(name) or ".." in name or not (c.drafts / name).exists():
             raise ApiError(404, "草稿不存在")
         trash = c.drafts / "deleted"
         trash.mkdir(exist_ok=True)
@@ -502,10 +751,7 @@ class Handler(BaseHTTPRequestHandler):
         item = str(self.body_json().get("item", "")).strip().lower()
         if not re.match(r"^(@?[a-z0-9.\-]+\.[a-z]{2,24}|[^@\s]+@[a-z0-9.\-]+\.[a-z]{2,24})$", item):
             raise ApiError(400, "请输入邮箱或 @域名")
-        c.ensure()
-        if item not in c.suppressed():
-            with open(c.suppression, "a", encoding="utf-8") as f:
-                f.write(item + "\n")
+        c.add_suppression(item)
         rows = c.load()
         for r in rows:
             if item in r["emails"].lower() and r["status"] not in ("bounced", "unsubscribed"):
@@ -523,19 +769,26 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--root", default="trade-leads", help="folder containing campaign folders (default ./trade-leads)")
+    ap.add_argument("--root", default="", help="campaign data root (default: unified ~/.trade-lead-hunter config)")
     ap.add_argument("--port", type=int_range(1024, 65535), default=8765)
     ap.add_argument("--no-browser", action="store_true")
     a = ap.parse_args()
 
-    Handler.root = Path(a.root).resolve()
+    if a.root:
+        Handler.root = Path(a.root).expanduser().resolve()
+        Handler.root.mkdir(parents=True, exist_ok=True)
+        register_recent_root(Handler.root)
+    else:
+        Handler.root = get_data_root()
+        Handler.root.mkdir(parents=True, exist_ok=True)
+
     try:
         srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
     except OSError as e:
         sys.exit(f"端口 {a.port} 无法使用（可能已被占用）：{e}\n换一个端口：--port 8766")
     url = f"http://127.0.0.1:{a.port}/"
     print(f"外贸猎客面板已启动: {url}")
-    print(f"数据目录: {Handler.root}  ({len(campaigns(Handler.root))} 个项目)")
+    print(f"统一数据目录: {Handler.root}  ({len(campaigns(Handler.root))} 个项目)")
     print("按 Ctrl+C 停止。")
     if not a.no_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()

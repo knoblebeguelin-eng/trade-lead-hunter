@@ -137,11 +137,20 @@ def load_verified_map(c: Campaign) -> dict:
         return {}
 
 
+def is_reply_draft(meta: dict) -> bool:
+    return (meta.get("kind") or "cold").strip().lower() == "reply"
+
+
 def validate(
     path: Path, meta: dict, body: str, leads: dict, log: list[dict], suppressed: set,
     verified_map: dict | None = None,
 ) -> tuple[list, list]:
     errors, warnings = [], []
+    kind = (meta.get("kind") or "cold").strip().lower()
+    if kind not in ("cold", "reply"):
+        errors.append(f"invalid draft kind '{kind}' (allowed: cold, reply)")
+    is_reply = (kind == "reply")
+
     to = meta.get("to", "")
     if not to:
         errors.append("missing 'to'")
@@ -168,20 +177,30 @@ def validate(
     lead = leads.get(meta.get("lead_id", "")) if meta.get("lead_id") else None
     if meta.get("lead_id") and not lead:
         warnings.append(f"lead_id '{meta['lead_id']}' not found in leads.csv")
-    if lead and lead["status"] in ("unsubscribed", "bounced", "skip", "replied", "won"):
+
+    # Never allow cold outreach, follow-up, OR manual reply to bypass unsubscribed / bounced / skip
+    if lead and lead["status"] in ("unsubscribed", "bounced", "skip"):
         errors.append(f"lead status is '{lead['status']}'")
-    followup = int(meta.get("followup") or 0)
-    prev = [r for r in log if r["to"].lower() == to.lower()]
-    if prev and followup == 0:
-        errors.append(f"already emailed {to} on {prev[-1]['date']} (set followup: 1 for a follow-up)")
-    if followup and not prev:
-        warnings.append("follow-up draft but no previous email logged to this address")
-    if followup and prev and prev[-1]["date"] == today():
-        errors.append("follow-up on the same day as previous email")
+    elif is_reply:
+        has_link = bool(meta.get("reply_to_id") or meta.get("in_reply_to"))
+        if not has_link and (not lead or lead["status"] not in ("replied", "meeting", "won")):
+            errors.append("manual reply draft must reference an incoming inquiry (reply_to_id or replied lead)")
+    else:
+        if lead and lead["status"] in ("replied", "meeting", "won"):
+            errors.append(f"lead status is '{lead['status']}'")
+        followup = int(meta.get("followup") or 0)
+        prev = [r for r in log if r["to"].lower() == to.lower()]
+        if prev and followup == 0:
+            errors.append(f"already emailed {to} on {prev[-1]['date']} (set followup: 1 for a follow-up)")
+        if followup and not prev:
+            warnings.append("follow-up draft but no previous email logged to this address")
+        if followup and prev and prev[-1]["date"] == today():
+            errors.append("follow-up on the same day as previous email")
+
     words = len(re.findall(r"\w+", body))
-    if words > 180:
+    if not is_reply and words > 180:
         warnings.append(f"long body ({words} words; aim for 60-120)")
-    if words < 25:
+    if words < (8 if is_reply else 25):
         warnings.append(f"very short body ({words} word{'' if words == 1 else 's'})")
     if SPAMMY.search(meta.get("subject", "") + " " + body):
         warnings.append("spam-trigger wording found")
@@ -206,12 +225,16 @@ def build_message(cfg: dict, meta: dict, body: str, to_override: str | None = No
     msg["Message-ID"] = make_msgid(domain=cfg["from_email"].split("@")[-1])
     if cfg.get("reply_to"):
         msg["Reply-To"] = cfg["reply_to"]
+    if meta.get("in_reply_to"):
+        msg["In-Reply-To"] = meta["in_reply_to"]
+        msg["References"] = meta["in_reply_to"]
     if cfg.get("bcc_self") and not to_override:
         msg["Bcc"] = cfg["from_email"]
-    msg["List-Unsubscribe"] = f"<mailto:{cfg.get('reply_to') or cfg['from_email']}?subject=unsubscribe>"
-    optout = (cfg.get("optout_text") or "").strip()
-    if optout and optout.lower()[:30] not in body.lower():
-        body = body.rstrip() + "\n\n--\n" + optout + "\n"
+    if not is_reply_draft(meta):
+        msg["List-Unsubscribe"] = f"<mailto:{cfg.get('reply_to') or cfg['from_email']}?subject=unsubscribe>"
+        optout = (cfg.get("optout_text") or "").strip()
+        if optout and optout.lower()[:30] not in body.lower():
+            body = body.rstrip() + "\n\n--\n" + optout + "\n"
     msg.set_content(body)
     return msg
 
@@ -243,6 +266,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("campaign")
     ap.add_argument("--send", action="store_true", help="actually send (otherwise dry run)")
+    ap.add_argument("--replies", action="store_true",
+                    help="process manual inquiry-reply drafts (kind: reply) instead of batch cold drafts")
     ap.add_argument("--test-to", help="send the first valid draft to this address only (subject prefixed [TEST])")
     ap.add_argument("--limit", type=int_range(1), help="max emails this run (>= 1)")
     ap.add_argument("--only", action="append", help="only these draft file names or lead ids")
@@ -266,8 +291,15 @@ def main():
 
     valid = []
     seen_to: set[str] = set()
+    considered = 0
     for p in drafts:
         meta, body = parse_draft(p)
+        reply_flag = is_reply_draft(meta)
+        if reply_flag != a.replies:
+            if reply_flag:
+                print(f"[SKIP ] {p.name:40} -> manual inquiry reply (excluded from batch cold queue; use --replies)")
+            continue
+        considered += 1
         errs, warns = validate(p, meta, body, leads, log, suppressed, verified_map)
         to_key = meta.get("to", "").lower()
         if to_key and to_key in seen_to:
@@ -288,7 +320,7 @@ def main():
     n = min(len(valid), cap_left)
     if a.limit is not None:
         n = min(n, a.limit)
-    print(f"\n{len(valid)}/{len(drafts)} drafts valid | sent today {sent_today}/{cfg['daily_cap']} | "
+    print(f"\n{len(valid)}/{considered} drafts valid | sent today {sent_today}/{cfg['daily_cap']} | "
           f"this run would send {n}")
 
     if a.test_to:
@@ -336,10 +368,11 @@ def main():
                 continue
             sent += 1
             append_log(c, {"sent_at": now(), "date": today(), "lead_id": meta.get("lead_id", ""),
-                           "to": meta["to"], "subject": meta["subject"], "followup": meta.get("followup", "0"),
+                           "to": meta["to"], "subject": meta["subject"],
+                           "followup": "reply" if is_reply_draft(meta) else meta.get("followup", "0"),
                            "message_id": msg["Message-ID"], "draft": p.name})
             lid = meta.get("lead_id")
-            if lid in leads:
+            if lid in leads and not is_reply_draft(meta):
                 leads[lid]["status"] = "sent"
                 leads[lid]["updated_at"] = now()
             dest = c.sent_dir / (f"{today()}_{p.name}")

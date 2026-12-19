@@ -2,6 +2,7 @@
 """Lead database for a campaign (CSV, deduplicated by domain).
 
 Commands:
+  root     [--set <dir>]                      show or set the unified campaign data root
   init     <campaign>                         create folders, profile.md, leads.csv
   add      <campaign> --company .. [--website ..] [...]
   import   <campaign> <file.csv|file.json> [--source ..] [--overwrite]
@@ -17,16 +18,30 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import json
+import re
 import shutil
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (EMAIL_CHECKS, FIELDS, REPLY_INTENTS, SKILL_DIR, STATUSES,  # noqa: E402
-                     Campaign, int_range, now, upsert)
+                     Campaign, get_data_root, int_range, load_app_config, now,
+                     set_data_root, upsert)
 
 LEAD_ARGS = [f for f in FIELDS if f not in ("id", "domain", "created_at", "updated_at")]
+
+
+def cmd_root(a):
+    if a.set_dir:
+        root = set_data_root(a.set_dir)
+        print(f"Unified data root updated: {root}")
+    else:
+        cfg = load_app_config()
+        print(f"data_root   : {get_data_root()}")
+        if cfg.get("recent_roots"):
+            print(f"recent_roots: {cfg['recent_roots']}")
 
 
 def cmd_init(a):
@@ -54,52 +69,210 @@ def cmd_add(a):
     print(f"{result}: {lid}")
 
 
-def _read_records(path: Path) -> list[dict]:
-    if path.suffix.lower() in (".json", ".jsonl"):
-        text = path.read_text(encoding="utf-8-sig").strip()
-        if path.suffix.lower() == ".jsonl" or (text and text[0] != "["):
-            return [json.loads(l) for l in text.splitlines() if l.strip()]
-        data = json.loads(text)
-        return data if isinstance(data, list) else [data]
-    with open(path, newline="", encoding="utf-8-sig") as f:
-        return list(csv.DictReader(f))
-
-
 ALIASES = {
-    "name": "company", "company_name": "company", "title": "company", "business": "company",
-    "url": "website", "site": "website", "web": "website", "email": "emails", "mail": "emails",
-    "phone": "phones", "tel": "phones", "telephone": "phones", "type": "category",
-    "industry": "category", "location": "city", "link": "source_url", "maps_url": "source_url",
+    # English
+    "name": "company", "company": "company", "companyname": "company", "company_name": "company",
+    "title": "company", "business": "company", "businessname": "company",
+    "url": "website", "site": "website", "web": "website", "website": "website",
+    "homepage": "website", "domain": "website",
+    "country": "country", "countryregion": "country", "nation": "country", "market": "country",
+    "city": "city", "town": "city", "location": "city",
+    "address": "address", "street": "address", "addr": "address",
+    "category": "category", "type": "category", "industry": "category", "buyertype": "category", "niche": "category",
+    "description": "description", "desc": "description", "summary": "description", "about": "description",
+    "email": "emails", "emails": "emails", "mail": "emails", "e-mail": "emails",
+    "emailaddress": "emails", "contactemail": "emails",
+    "phone": "phones", "phones": "phones", "tel": "phones", "telephone": "phones",
+    "mobile": "phones", "phonenumber": "phones",
+    "whatsapp": "whatsapp", "wa": "whatsapp", "whatsappnumber": "whatsapp",
+    "contactname": "contact_name", "contact_name": "contact_name", "contact": "contact_name",
+    "person": "contact_name", "contactperson": "contact_name", "buyername": "contact_name",
+    "contactrole": "contact_role", "contact_role": "contact_role", "role": "contact_role",
+    "position": "contact_role", "jobtitle": "contact_role", "job_title": "contact_role",
+    "score": "score", "grade": "grade", "tier": "grade", "level": "grade",
+    "status": "status", "stage": "status",
+    "notes": "notes", "note": "notes", "remark": "notes", "remarks": "notes", "comment": "notes",
+    "source": "source", "channel": "source",
+    "sourceurl": "source_url", "source_url": "source_url", "link": "source_url",
+    "mapsurl": "source_url", "maps_url": "source_url",
+    # Chinese common Excel headers
+    "公司": "company", "公司名": "company", "公司名称": "company", "企业": "company",
+    "企业名": "company", "企业名称": "company", "客户": "company", "客户名": "company",
+    "客户名称": "company", "商家": "company", "商家名称": "company", "买家": "company", "买家名称": "company",
+    "官网": "website", "官网网址": "website", "公司官网": "website", "网站": "website",
+    "网址": "website", "主页": "website", "企业网址": "website", "企业网站": "website", "域名": "website",
+    "国家": "country", "国家/地区": "country", "国家地区": "country", "地区": "country",
+    "市场": "country", "所属国家": "country",
+    "城市": "city", "所在地": "city", "所在城市": "city",
+    "地址": "address", "详细地址": "address", "公司地址": "address", "街道地址": "address",
+    "类型": "category", "买家类型": "category", "客户类型": "category", "行业": "category",
+    "类别": "category", "分类": "category", "主营业务": "category",
+    "简介": "description", "公司简介": "description", "业务描述": "description", "描述": "description",
+    "邮箱": "emails", "电子邮箱": "emails", "邮件": "emails", "邮箱地址": "emails",
+    "联系邮箱": "emails", "客户邮箱": "emails",
+    "电话": "phones", "联系电话": "phones", "手机号": "phones", "手机": "phones",
+    "电话号码": "phones", "座机": "phones",
+    "whatsapp号": "whatsapp",
+    "联系人": "contact_name", "联系人姓名": "contact_name", "姓名": "contact_name",
+    "负责人": "contact_name", "采购负责人": "contact_name", "对接人": "contact_name",
+    "职位": "contact_role", "职务": "contact_role", "岗位": "contact_role", "头衔": "contact_role",
+    "分数": "score", "得分": "score", "匹配分": "score",
+    "分级": "grade", "等级": "grade", "客户等级": "grade", "级别": "grade",
+    "状态": "status", "跟进状态": "status", "阶段": "status",
+    "备注": "notes", "说明": "notes", "跟进备注": "notes", "跟进记录": "notes",
+    "来源": "source", "客户来源": "source", "渠道": "source",
+    "来源链接": "source_url", "来源网址": "source_url",
 }
+
+
+def normalize_header(col: str) -> str:
+    """Map an English or Chinese column header to a canonical lead field name (or '')."""
+    if not col:
+        return ""
+    raw = col.strip().lstrip("\ufeff")
+    low = raw.lower()
+    if low in FIELDS:
+        return low
+    if low in ALIASES:
+        return ALIASES[low]
+    compact = re.sub(r"[\s*＊()（）\[\]【】_\-]+", "", low)
+    compact = re.sub(r"(必填|选填|optional|required)$", "", compact)
+    if compact in FIELDS:
+        return compact
+    return ALIASES.get(compact, "")
+
+
+def detect_delimiter(header_line: str) -> tuple[str, str]:
+    """Detect tab (Excel paste), semicolon, or comma delimiter from the header line."""
+    tabs = header_line.count("\t")
+    commas = header_line.count(",")
+    semis = header_line.count(";")
+    if tabs > 0 and tabs >= commas:
+        return "\t", "tab"
+    if semis > commas and semis > 0:
+        return ";", "semicolon"
+    return ",", "comma"
+
+
+def parse_import_text(
+    text: str, fmt: str = "auto", column_map: dict[str, str] | None = None,
+) -> dict:
+    """Parse CSV / Excel-TSV / JSON / JSONL text with header mapping and 3-row preview."""
+    cleaned = (text or "").lstrip("\ufeff").strip()
+    if not cleaned:
+        return {"format": "empty", "delimiter_name": "", "headers": [], "mapping": {},
+                "has_identity_col": False, "preview_rows": [], "records": []}
+
+    is_json = fmt in ("json", "jsonl") or (fmt == "auto" and cleaned[0] in "[{")
+    if is_json:
+        if cleaned[0] == "[":
+            data = json.loads(cleaned)
+            raw_list = data if isinstance(data, list) else [data]
+        else:
+            raw_list = [json.loads(line) for line in cleaned.splitlines() if line.strip()]
+        headers: list[str] = []
+        for item in raw_list:
+            if isinstance(item, dict):
+                for k in item.keys():
+                    if k not in headers:
+                        headers.append(str(k))
+        mapping = {h: (column_map[h] if (column_map and h in column_map) else normalize_header(h))
+                   for h in headers}
+        records = []
+        for idx, item in enumerate(raw_list, start=1):
+            if not isinstance(item, dict):
+                records.append((idx, {"_raw": str(item)}, {}))
+                continue
+            norm = {}
+            for k, v in item.items():
+                target = mapping.get(str(k), "")
+                if isinstance(v, list):
+                    v = ";".join(map(str, v))
+                if target in FIELDS and target not in ("id", "created_at", "updated_at") and v not in (None, ""):
+                    norm[target] = str(v).strip()
+            records.append((idx, {str(k): ("" if v is None else str(v)) for k, v in item.items()}, norm))
+        has_id = any(m in ("company", "website") for m in mapping.values())
+        preview = [{"row": rnum, "raw": raw, "mapped": mp} for rnum, raw, mp in records[:3]]
+        return {"format": "json", "delimiter_name": "json", "headers": headers, "mapping": mapping,
+                "has_identity_col": has_id, "preview_rows": preview, "records": records}
+
+    first_line = cleaned.splitlines()[0]
+    delim, delim_name = detect_delimiter(first_line)
+    reader = csv.reader(io.StringIO(cleaned), delimiter=delim)
+    all_rows = list(reader)
+    if not all_rows:
+        return {"format": "csv", "delimiter_name": delim_name, "headers": [], "mapping": {},
+                "has_identity_col": False, "preview_rows": [], "records": []}
+    headers = [h.strip() for h in all_rows[0]]
+    mapping = {h: (column_map[h] if (column_map and h in column_map) else normalize_header(h))
+               for h in headers}
+    has_id = any(m in ("company", "website") for m in mapping.values())
+    records = []
+    for row_idx, vals in enumerate(all_rows[1:], start=2):
+        if not any(str(v).strip() for v in vals):
+            continue  # skip completely empty lines
+        raw_dict = {}
+        norm = {}
+        for ci, h in enumerate(headers):
+            if not h:
+                continue
+            val = vals[ci].strip() if ci < len(vals) else ""
+            raw_dict[h] = val
+            target = mapping.get(h, "")
+            if target in FIELDS and target not in ("id", "created_at", "updated_at") and val:
+                norm[target] = (norm[target] + ";" + val) if target in norm else val
+        records.append((row_idx, raw_dict, norm))
+    preview = [{"row": rnum, "raw": raw, "mapped": mp} for rnum, raw, mp in records[:3]]
+    return {"format": "csv", "delimiter_name": delim_name, "headers": headers, "mapping": mapping,
+            "has_identity_col": has_id, "preview_rows": preview, "records": records}
+
+
+def import_parsed_records(
+    rows: list[dict], parsed: dict, default_source: str = "", default_country: str = "",
+    overwrite: bool = False,
+) -> dict:
+    stats: dict = {"added": 0, "merged": 0, "unchanged": 0, "skipped": 0, "failed_rows": []}
+    for row_num, raw_dict, norm in parsed["records"]:
+        rec = dict(norm)
+        if default_source and not rec.get("source"):
+            rec["source"] = default_source
+        if default_country and not rec.get("country"):
+            rec["country"] = default_country
+        if not rec.get("company") and not rec.get("website"):
+            stats["skipped"] += 1
+            sample = " | ".join(f"{k}={v}" for k, v in list(raw_dict.items())[:4] if v)
+            stats["failed_rows"].append({
+                "row": row_num,
+                "reason": "缺少“公司名称”和“官网网址”",
+                "sample": sample[:120] or "（空行或列名未匹配）",
+            })
+            continue
+        _, res = upsert(rows, rec, overwrite=overwrite)
+        stats[res] += 1
+    return stats
 
 
 def cmd_import(a):
     c = Campaign(a.campaign)
     c.require()
     rows = c.load()
-    stats = {"added": 0, "merged": 0, "unchanged": 0, "skipped": 0}
-    for path in a.files:
-        for rec in _read_records(Path(path)):
-            norm = {}
-            for k, v in rec.items():
-                if k is None:
-                    continue
-                key = ALIASES.get(k.strip().lower(), k.strip().lower())
-                if isinstance(v, list):
-                    v = ";".join(map(str, v))
-                if key in FIELDS and v not in (None, ""):
-                    norm[key] = str(v)
-            if a.source and not norm.get("source"):
-                norm["source"] = a.source
-            if a.country and not norm.get("country"):
-                norm["country"] = a.country
-            if not norm.get("company") and not norm.get("website"):
-                stats["skipped"] += 1
-                continue
-            _, res = upsert(rows, norm, overwrite=a.overwrite)
-            stats[res] += 1
+    totals = {"added": 0, "merged": 0, "unchanged": 0, "skipped": 0}
+    all_failures = []
+    for p_str in a.files:
+        path = Path(p_str)
+        fmt = "json" if path.suffix.lower() in (".json", ".jsonl") else "auto"
+        parsed = parse_import_text(path.read_text(encoding="utf-8-sig"), fmt=fmt)
+        if not parsed["has_identity_col"] and parsed["headers"]:
+            print(f"WARNING ({path.name}): 未识别到公司名称或官网列，当前表头: {parsed['headers']}", file=sys.stderr)
+        st = import_parsed_records(rows, parsed, default_source=a.source or "",
+                                   default_country=a.country or "", overwrite=a.overwrite)
+        for k in totals:
+            totals[k] += st[k]
+        all_failures.extend(st["failed_rows"])
     c.save(rows)
-    print(json.dumps(stats), f"total={len(rows)}")
+    print(json.dumps(totals, ensure_ascii=False), f"total={len(rows)}")
+    for fail in all_failures[:10]:
+        print(f"  skipped row {fail['row']}: {fail['reason']} ({fail['sample']})", file=sys.stderr)
 
 
 def _find(rows, lid):
@@ -141,6 +314,9 @@ def cmd_update(a):
         else:
             pairs_local = pairs
         r.update(pairs_local)
+        if r.get("status") == "unsubscribed" or r.get("reply_intent") == "unsubscribe":
+            if r.get("emails"):
+                c.add_suppression(r["emails"])
         r["updated_at"] = now()
         print(f"updated: {r['id']}")
     c.save(rows)
@@ -256,6 +432,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    s = sub.add_parser("root"); s.add_argument("--set", dest="set_dir"); s.set_defaults(fn=cmd_root)
     s = sub.add_parser("init"); s.add_argument("campaign"); s.set_defaults(fn=cmd_init)
 
     s = sub.add_parser("add"); s.add_argument("campaign")

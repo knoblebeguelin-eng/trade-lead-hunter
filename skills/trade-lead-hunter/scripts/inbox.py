@@ -330,13 +330,57 @@ def save_replies(c: Campaign, rows: list[dict]) -> None:
 
 
 def _add_suppression(c: Campaign, addr: str) -> None:
-    addr = addr.strip().lower()
-    if not addr or "@" not in addr:
+    c.add_suppression(addr)
+
+
+def _recompute_lead_from_replies(
+    lead: dict, all_replies: list[dict], forced_status: str | None = None,
+) -> None:
+    """Update lead summary/intent/status chronologically; unsubscribe is sticky and always wins."""
+    lead_replies = sorted(
+        (r for r in all_replies if r.get("lead_id") == lead["id"]),
+        key=lambda r: (r.get("received_at", ""), r.get("reply_id", "")),
+    )
+    unsub_replies = [r for r in lead_replies if r.get("intent") == "unsubscribe"]
+    is_unsub = (
+        bool(unsub_replies)
+        or lead.get("status") == "unsubscribed"
+        or lead.get("reply_intent") == "unsubscribe"
+        or forced_status == "unsubscribed"
+    )
+    if is_unsub:
+        lead["status"] = "unsubscribed"
+        lead["reply_intent"] = "unsubscribe"
+        src = unsub_replies[-1] if unsub_replies else (lead_replies[-1] if lead_replies else None)
+        if src:
+            lead["reply_summary"] = f"[{src['received_at'][:10]}] {src['summary']}"
+        lead["updated_at"] = now()
         return
-    c.ensure()
-    if addr not in c.suppressed():
-        with open(c.suppression, "a", encoding="utf-8") as f:
-            f.write(addr + "\n")
+
+    if not lead_replies:
+        if forced_status:
+            lead["status"] = forced_status
+            lead["updated_at"] = now()
+        return
+
+    non_ooo = [r for r in lead_replies if r.get("intent") != "out_of_office"]
+    chosen = non_ooo[-1] if non_ooo else lead_replies[-1]
+    lead["reply_intent"] = chosen["intent"]
+    lead["reply_summary"] = f"[{chosen['received_at'][:10]}] {chosen['summary']}"
+
+    if forced_status:
+        lead["status"] = forced_status
+    else:
+        cur_st = lead.get("status", "")
+        if chosen["intent"] == "bounce":
+            if cur_st not in ("won", "meeting", "replied"):
+                lead["status"] = "bounced"
+        elif chosen["intent"] == "out_of_office":
+            pass  # keep 'sent' so follow-up remains possible
+        else:
+            if cur_st not in ("won", "meeting"):
+                lead["status"] = "replied"
+    lead["updated_at"] = now()
 
 
 def process_messages(c: Campaign, raw_messages: list[bytes], self_email: str = "") -> dict:
@@ -375,7 +419,9 @@ def process_messages(c: Campaign, raw_messages: list[bytes], self_email: str = "
     stats = {"scanned": len(raw_messages), "matched": 0, "skipped_duplicate": 0,
              "unmatched": 0, "by_intent": {}}
 
-    for raw in raw_messages:
+    # Stage 1: parse all messages first, then sort chronologically (oldest -> newest)
+    parsed_items = []
+    for idx, raw in enumerate(raw_messages):
         msg = email.message_from_bytes(raw, policy=email.policy.default)
         msgid = (str(msg.get("Message-ID") or "")).strip()
         if msgid and msgid in seen_msgids:
@@ -385,6 +431,23 @@ def process_messages(c: Campaign, raw_messages: list[bytes], self_email: str = "
         addrs = getaddresses([str(msg.get("From") or "")])
         from_name, from_email = (_decode_hdr(addrs[0][0]), addrs[0][1].strip().lower()) if addrs else ("", "")
         if self_email and from_email == self_email:
+            continue
+
+        try:
+            dt = parsedate_to_datetime(str(msg.get("Date") or ""))
+            if dt.tzinfo is not None:
+                dt = dt.astimezone().replace(tzinfo=None)
+            recv_at = dt.replace(microsecond=0).isoformat(sep=" ")
+        except Exception:
+            recv_at = now()
+        parsed_items.append((recv_at, idx, msg, msgid, from_name, from_email))
+
+    parsed_items.sort(key=lambda x: (x[0], x[1]))
+    touched_leads: dict[str, dict] = {}
+
+    for recv_at, _, msg, msgid, from_name, from_email in parsed_items:
+        if msgid and msgid in seen_msgids:
+            stats["skipped_duplicate"] += 1
             continue
 
         subject = _decode_hdr(str(msg.get("Subject") or ""))
@@ -426,14 +489,6 @@ def process_messages(c: Campaign, raw_messages: list[bytes], self_email: str = "
             stats["unmatched"] += 1
             continue
 
-        try:
-            dt = parsedate_to_datetime(str(msg.get("Date") or ""))
-            if dt.tzinfo is not None:
-                dt = dt.astimezone().replace(tzinfo=None)
-            recv_at = dt.replace(microsecond=0).isoformat(sep=" ")
-        except Exception:
-            recv_at = now()
-
         clean_text = body if bounce else strip_quoted_reply(body)
         digest = hashlib.sha1((msgid or f"{from_email}|{subject}|{recv_at}").encode("utf-8", "replace")).hexdigest()[:10]
         reply_id = f"{matched_lead['id']}_{digest}"
@@ -445,6 +500,15 @@ def process_messages(c: Campaign, raw_messages: list[bytes], self_email: str = "
         cls = classify_reply(from_email, subject, clean_text, msg, is_bounce=bounce,
                              self_email=self_email, known_lead_emails=known_emails)
         intent = cls["intent"]
+        if intent == "not_interested" and re.search(r"\bno[,. ]+thanks\b|\bno thank you\b", clean_text.lower()):
+            intent = "unsubscribe"
+            cls["summary"] = "客户回复 no thanks 退订，已自动加入退订黑名单"
+
+        # Step A: ALWAYS write suppression list FIRST as an independent contact block
+        if intent == "unsubscribe":
+            _add_suppression(c, from_email)
+        elif intent == "bounce" and bounced_addr:
+            _add_suppression(c, bounced_addr)
 
         record = {
             "reply_id": reply_id,
@@ -472,37 +536,20 @@ def process_messages(c: Campaign, raw_messages: list[bytes], self_email: str = "
             seen_msgids.add(msgid)
         seen_ids.add(reply_id)
 
-        # Update lead status & suppression safely
-        matched_lead["reply_intent"] = intent
-        matched_lead["reply_summary"] = f"[{recv_at[:10]}] {cls['summary']}"
-        if cls["extracted_contacts"]:
+        if cls["extracted_contacts"] and intent != "unsubscribe":
             existing_e = split_list(matched_lead.get("emails", ""))
             for ne in split_list(cls["extracted_contacts"]):
                 if ne.lower() not in {x.lower() for x in existing_e}:
                     existing_e.insert(0, ne)
             matched_lead["emails"] = ";".join(existing_e)
 
-        cur_st = matched_lead.get("status", "")
-        if intent == "bounce":
-            if cur_st not in ("won", "meeting", "replied"):
-                matched_lead["status"] = "bounced"
-            if bounced_addr:
-                _add_suppression(c, bounced_addr)
-        elif intent == "unsubscribe":
-            matched_lead["status"] = "unsubscribed"
-            _add_suppression(c, from_email)
-        elif intent == "not_interested" and re.search(r"\bno[,. ]+thanks\b|\bno thank you\b", clean_text.lower()):
-            matched_lead["status"] = "unsubscribed"
-            _add_suppression(c, from_email)
-        elif intent == "out_of_office":
-            pass  # keep 'sent' so follow-up remains possible
-        else:
-            if cur_st not in ("won", "meeting"):
-                matched_lead["status"] = "replied"
-        matched_lead["updated_at"] = now()
-
+        touched_leads[matched_lead["id"]] = matched_lead
         stats["matched"] += 1
         stats["by_intent"][intent] = stats["by_intent"].get(intent, 0) + 1
+
+    # Step B: Recompute each touched lead's state chronologically with sticky unsubscribe protection
+    for lead in touched_leads.values():
+        _recompute_lead_from_replies(lead, existing_replies)
 
     existing_replies.sort(key=lambda r: r.get("received_at", ""), reverse=True)
     save_replies(c, existing_replies)
@@ -635,18 +682,17 @@ def set_reply_intent(
 
     leads = c.load()
     lead = next((l for l in leads if l["id"] == rec["lead_id"]), None)
+    # Write suppression FIRST, regardless of whether `status` was also passed alongside `intent`!
+    if intent == "unsubscribe" or status == "unsubscribed":
+        _add_suppression(c, rec["from_email"])
+        if lead and lead.get("emails"):
+            c.add_suppression(lead["emails"])
+    elif intent == "bounce" or status == "bounced":
+        _add_suppression(c, rec["from_email"])
+
     if lead:
-        lead["reply_intent"] = intent
-        lead["reply_summary"] = f"[{rec['received_at'][:10]}] {rec['summary']}"
-        if status:
-            lead["status"] = status
-        elif intent == "unsubscribe":
-            lead["status"] = "unsubscribed"
-            _add_suppression(c, rec["from_email"])
-        elif intent == "bounce":
-            lead["status"] = "bounced"
-            _add_suppression(c, rec["from_email"])
-        lead["updated_at"] = now()
+        forced = "unsubscribed" if (intent == "unsubscribe" or status == "unsubscribed") else status
+        _recompute_lead_from_replies(lead, rows, forced_status=forced)
         c.save(leads)
     return rec
 

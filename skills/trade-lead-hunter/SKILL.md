@@ -36,23 +36,26 @@ extra packages).
 6. Talk to the user in their language (usually Chinese); write outreach emails in the buyer's
    language (English by default).
 
-## Data layout
+## Data layout (unified across AI assistant & desktop dashboard)
 
-Each campaign lives in its own folder (default `./trade-leads/<campaign>/` under the user's
-current working directory):
+All campaigns default to a **unified user data root** configured in `~/.trade-lead-hunter/config.json`
+(run `python "<SKILL_DIR>/scripts/leads.py" root` to inspect; on Windows defaults to
+`D:\Workspace\trade-leads` or `~/trade-leads`). Passing `trade-leads/<campaign>` or `<campaign>` to
+any script automatically resolves into that unified data root so projects you create in ANY
+workspace immediately appear in the user's desktop dashboard!
 
 ```
-trade-leads/<campaign>/
+<DATA_ROOT>/<campaign>/
 ├── profile.md        # product, ideal customer profile (ICP), target markets, sender info
 ├── leads.csv         # single source of truth for all leads (managed by leads.py)
 ├── pages/<id>.txt    # website text snapshots collected by enrich.py (read these to score)
-├── drafts/<id>.md    # outreach drafts you write (front matter + body)
+├── drafts/<id>.md    # cold outreach drafts & manual inquiry replies (kind: reply)
 ├── drafts/sent/      # drafts moved here after sending
 ├── sent_log.csv      # every email sent (send.py)
-├── email_verification.json # per-address DNS MX / disposable / typo report (verify_emails.py)
+├── email_verification.json # per-address syntax / disposable / DNS MX report (verify_emails.py)
 ├── replies.csv       # matched customer replies & buyer intent (inbox.py)
 ├── replies/<id>.json # full reply text & stripped customer message (inbox.py)
-├── suppression.txt   # emails/domains that must never be contacted (unsubscribes, bounces)
+├── suppression.txt   # independent contact blocklist (unsubscribes, bounces — ALWAYS enforced)
 └── smtp.json         # SMTP/IMAP settings (never commit / never print the password)
 ```
 
@@ -152,8 +155,11 @@ opt-out footer, and logs to `sent_log.csv` while updating lead status to `sent`.
   classifies replies (`interested`, `question`, `referral`, `out_of_office`, `not_interested`,
   `unsubscribe`, `bounce`). For every `--pending-ai` reply, run `inbox.py show <c> <reply_id>`, read
   the buyer's exact message yourself, refine intent/summary with
-  `inbox.py set-intent <c> <reply_id> --intent ... --summary "..." [--status meeting]`, and offer to
-  draft a tailored reply!
+  `inbox.py set-intent <c> <reply_id> --intent ... --summary "..." [--status meeting]`, and if the
+  buyer asked a question or requested a quote (and is NOT unsubscribed/bounced), draft a **manual
+  inquiry reply** (`drafts/reply_<id>.md` with `kind: reply`, `reply_to_id: <reply_id>`, and
+  `in_reply_to: <message_id>` in front matter). Manual inquiry replies are strictly isolated from
+  the batch cold-email queue: preview/send them with `send.py <c> --replies [--send]`.
 - **Visual CRM dashboard (中文客户管理面板)**:
   `python "<SKILL_DIR>/scripts/dashboard.py" --root trade-leads` opens http://127.0.0.1:8765 —
   create campaigns, add/import/batch-edit/delete leads, switch between list table and **Sales Kanban

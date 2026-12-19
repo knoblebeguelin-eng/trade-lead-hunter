@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import datetime as _dt
+import json
 import os
 import re
 import sys
@@ -137,9 +138,98 @@ def join_list(values) -> str:
     return ";".join(out)
 
 
+# ---- Unified user configuration & data directory ----
+def config_home() -> Path:
+    env = os.environ.get("TLH_HOME")
+    return Path(env).resolve() if env else (Path.home() / ".trade-lead-hunter")
+
+
+def load_app_config() -> dict:
+    p = config_home() / "config.json"
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_app_config(updates: dict) -> dict:
+    home = config_home()
+    home.mkdir(parents=True, exist_ok=True)
+    cfg = load_app_config()
+    cfg.update(updates)
+    p = home / "config.json"
+    fd, tmp = tempfile.mkstemp(dir=home, suffix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, p)
+    return cfg
+
+
+def _default_data_root() -> Path:
+    if os.name == "nt" and Path("D:/Workspace").exists():
+        return Path("D:/Workspace/trade-leads")
+    return Path.home() / "trade-leads"
+
+
+def get_data_root() -> Path:
+    env = os.environ.get("TLH_DATA_ROOT")
+    if env:
+        return Path(env).resolve()
+    cfg = load_app_config()
+    raw = cfg.get("data_root")
+    if raw:
+        return Path(raw).resolve()
+    root = _default_data_root().resolve()
+    save_app_config({"data_root": str(root), "recent_roots": [str(root)]})
+    return root
+
+
+def register_recent_root(root: Path) -> None:
+    try:
+        r_str = str(root.resolve())
+        temp_prefix = str(Path(tempfile.gettempdir()).resolve()).lower()
+        if r_str.lower().startswith(temp_prefix) and not os.environ.get("TLH_HOME"):
+            return
+        cfg = load_app_config()
+        recents = [x for x in (cfg.get("recent_roots") or []) if isinstance(x, str)]
+        if r_str not in recents:
+            recents.insert(0, r_str)
+            save_app_config({"recent_roots": recents[:12]})
+    except Exception:
+        pass
+
+
+def set_data_root(new_root: str | os.PathLike) -> Path:
+    root = Path(new_root).expanduser().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    cfg = load_app_config()
+    recents = [str(root)] + [x for x in (cfg.get("recent_roots") or []) if x != str(root)]
+    save_app_config({"data_root": str(root), "recent_roots": recents[:12]})
+    return root
+
+
+def resolve_campaign_dir(path: str | os.PathLike) -> Path:
+    p = Path(path).expanduser()
+    if p.is_absolute():
+        return p.resolve()
+    cwd_target = (Path.cwd() / p).resolve()
+    if (cwd_target / "leads.csv").exists():
+        register_recent_root(cwd_target.parent)
+        return cwd_target
+    parts = p.parts
+    if len(parts) == 1 and parts[0] not in (".", ".."):
+        return (get_data_root() / parts[0]).resolve()
+    if len(parts) == 2 and parts[0].lower() == "trade-leads":
+        return (get_data_root() / parts[1]).resolve()
+    return cwd_target
+
+
 class Campaign:
     def __init__(self, path: str | os.PathLike):
-        self.dir = Path(path).resolve()
+        self.dir = resolve_campaign_dir(path)
         self.leads_csv = self.dir / "leads.csv"
         self.pages = self.dir / "pages"
         self.drafts = self.dir / "drafts"
@@ -198,6 +288,21 @@ class Campaign:
             if line and not line.startswith("#"):
                 out.add(line)
         return out
+
+    def add_suppression(self, *addrs: str) -> list[str]:
+        """Write email(s) or @domain(s) to suppression.txt immediately as an independent block."""
+        self.ensure()
+        existing = self.suppressed()
+        added: list[str] = []
+        with open(self.suppression, "a", encoding="utf-8") as f:
+            for raw in addrs:
+                for item in split_list(raw):
+                    clean = item.strip().lower()
+                    if clean and ("@" in clean) and clean not in existing:
+                        f.write(clean + "\n")
+                        existing.add(clean)
+                        added.append(clean)
+        return added
 
 
 def is_suppressed(email: str, suppressed: set[str]) -> bool:
