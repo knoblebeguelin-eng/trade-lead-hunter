@@ -1,0 +1,39 @@
+name: CI & One-Click Package
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+  release:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build one-click zip package
+        run: |
+          mkdir -p dist/trade-lead-hunter
+          cp -R skills examples README.md LICENSE install.ps1 install.sh start-dashboard.sh requirements-maps.txt "一键安装.bat" "启动客户面板.bat" dist/trade-lead-hunter/
+          cd dist && zip -r trade-lead-hunter-oneclick.zip trade-lead-hunter
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/trade-lead-hunter-oneclick.zip

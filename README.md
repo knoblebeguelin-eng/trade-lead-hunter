@@ -1,136 +1,146 @@
 # Trade Lead Hunter · 外贸猎客
 
-> 装进 AI 助手就能用的**外贸获客技能包**：找海外买家 → 提取联系方式 → AI 打分分级 → 写个性化开发信 → 安全批量发送。
-> **不需要任何大模型 API Key**：分析和写作由你正在用的 AI（Claude Code / Codex / Antigravity 等）完成，脚本只负责抓取、存储和发送。
+> 零 API Key、带**中文可视化客户管理与销售看板**的**外贸获客全流程 AI 技能包**：
+> 找海外买家 → 官网深挖联系方式 → **独立邮箱有效性验证（DNS MX）** → AI 证据化打分分级 → 个性化英文开发信 → 安全限流群发 → **收件箱回信拉取与意向识别**。
 
-An AI-agent skill for foreign-trade B2B lead generation. Find overseas importers/distributors, enrich
-contacts from their websites, score them against your ideal customer profile, write personalized
-cold emails and send them safely over SMTP. **No LLM API key required** — the host agent does the
-thinking; bundled stdlib-only Python scripts do the crawling, storage and sending.
+An AI-agent skill & local visual CRM for foreign-trade B2B lead generation. Find overseas importers
+and distributors, extract contacts, verify email deliverability via DNS MX, score leads against your
+ideal customer profile, draft & safely send cold emails over SMTP, and automatically classify buyer
+replies via IMAP. **No external LLM API key required** — your AI assistant (Claude Code / Codex /
+Antigravity) does the reasoning; stdlib-only Python scripts handle crawling, verification, CRM,
+sending and inbox sync.
+
+![外贸猎客动态演示](images/demo.gif)
+
+> 🎬 高清完整演示视频：[`videos/demo.mp4`](videos/demo.mp4) ｜ 📖 真实实战案例：[`examples/led-germany-case.md`](examples/led-germany-case.md)
 
 ---
 
-## ✨ 特点
+## ✨ 核心能力
 
-| | |
+| 模块 | 说明 |
 |---|---|
-| 🔎 **两种找客户方式** | AI 联网搜索（多语种关键词手册、展会名录、竞品经销商）+ 可选的 Google 地图采集 |
-| 📇 **官网联系方式提取** | 首页 + 联系/关于/Impressum 页，支持 `mailto`、`name [at] domain` 混淆写法、Cloudflare 加密邮箱、电话、WhatsApp、LinkedIn/Facebook/Instagram 等 |
-| 🎯 **证据化打分** | 产品匹配、买家类型、进口信号、规模活跃度、可触达性五维 100 分制，A/B/C/D 分级，每条都写明依据 |
-| ✍️ **个性化开发信** | 以客户官网上的真实细节开头，60–120 词，一个明确的问题式 CTA |
-| 📮 **安全发送** | 默认演练模式；退订名单、防重复发送、每日上限、随机间隔、退订脚注、发送日志 |
-| 🖥️ **中文可视化面板** | 浏览器里看统计、搜索筛选客户、改分级和备注、审阅和修改开发信、管理退订名单、导出 CSV（只在本机运行） |
-| 🚫 **不编造** | 不猜邮箱、不编客户，所有数据带来源链接，推断内容标注"待核实" |
-| 🪶 **轻量** | 纯 Python 标准库（仅地图采集需 Playwright），数据都是本地 CSV，Excel 直接打开 |
+| 🖥️ **中文可视化客户管理（CRM + 看板）** | 本地浏览器中文面板：界面内新建项目、新增/导入/批量编辑客户、**列表视图与销售跟进看板（Kanban）切换**、在线编辑产品画像、审阅草稿、管理退订黑名单与导出 Excel CSV |
+| 🔎 **双引擎海外找客户** | AI 多语种联网检索（内置 12 语种进口商/批发商关键词手册、展会名录、竞品经销商）+ Google 地图城市商家批量采集 |
+| 📇 **官网深度联系方式提取** | 自动巡检首页与 `/contact`、`/about`、德国 `/impressum` 页，解析 `mailto`、`name [at] domain` 混淆、Cloudflare 加密邮箱、电话、WhatsApp 与 LinkedIn/Facebook/Instagram |
+| 🛡️ **独立邮箱有效性验证** | 独立校验 RFC 语法、常见域名拼写纠错（如 `gmial.com`）、100+ 一次性临时邮箱拦截、系统/隐私角色邮箱拦截、**真实域名 DNS MX / 空 MX（Null MX）/ NXDOMAIN 检测**（免疫国内 `198.18.0.0/15` Fake-IP 代理污染） |
+| 🎯 **五维证据化打分分级** | 产品匹配、买家类型、进口信号、规模活跃度、可触达性 100 分制 A/B/C/D 分级，自动筛除同行制造工厂，每条评分附官网依据 |
+| ✍️ **千人千面开发信与安全发送** | 以客户官网真实业务切入，60–120 词；默认演练预览，强制校验参数边界、退订黑名单、防重复发送、每日上限、随机间隔与合规退订脚注 |
+| 📬 **收件箱同步与回信意向识别** | 通过 IMAP（自动复用 `smtp.json` 凭据）或导入 `.eml` 拉取回信，自动剥离历史引用文本，多语种识别**🔥高意向询盘、❓询问细节、👉转交采购（自动提取新邮箱）、🏖️自动回复、🙅无意向、🚫退订与⚠️系统退信** |
+| 📦 **零门槛一键安装包** | Windows 双击 `一键安装.bat` 自动检测/安装 Python、部署 AI 技能并生成桌面快捷方式；双击 `启动客户面板.bat` 直开可视化系统 |
 
-整合并改进了这些开源项目的思路：superleads（来源标注、不猜邮箱）、foreign-trade-lead-agent（一句话找客户、批量开发信）、
-b2b-buyer-discovery（买家发现 + 开发信）、OpenOutreach（ICP 匹配解释 + 邮箱直发）、google-maps-scraper 系列（地图采集与官网邮箱抓取）。
+---
 
-## 🚀 安装
+## 📸 界面与实战效果展示
 
-需要 Python 3.9+。
+### 1. 项目概览与多维统计（`概览`）
+直观展示客户总数、MX 验证有效邮箱数、A/B 级优质客户、待发草稿、发送进度及高意向回信统计：
+
+![项目概览面板](images/dashboard-overview.png)
+
+### 2. 可视化客户管理与邮箱验证徽章（`客户管理 - 列表视图`）
+支持全文搜索、按分级/状态/邮箱验证结果/回信意向多维筛选，支持批量修改状态/分级、一键验证域名 MX 记录、新增客户与导入 CSV/JSON：
+
+![可视化客户管理列表](images/dashboard-crm-table.png)
+
+### 3. 销售漏斗跟进看板（`客户管理 - 跟进看板 Kanban`）
+告别纯 CSV 表格管理，按外贸开发全周期（`新线索 → 已补全 → 已打分 → 已写信 → 已发送 → 已回复 → 约谈中 → 已成交`）可视化推进：
+
+![销售跟进看板](images/dashboard-kanban.png)
+
+### 4. 收件箱自动同步与买方意向识别（`收件箱与意向`）
+自动剥离我方历史邮件引用，精准区分客户询价、同事转交（自动提取采购负责人新邮箱）、休假自动回复、退订与退信：
+
+![收件箱与回信意向识别](images/dashboard-inbox.png)
+
+### 5. 开发信草稿全中文合规体检（`开发信草稿`）
+发信前自动拦截一次性邮箱、域名拼写错误、无 MX 记录死域名、隐私/招聘邮箱、未替换占位符与垃圾邮件高危词：
+
+![开发信草稿检查](images/dashboard-drafts.png)
+
+### 📊 真实案例：德国 LED 面板灯进口商开发全流程
+从一句话建项、慕尼黑 Google 地图与德语搜索获客、Impressum 页邮箱提取与 MX 验证，到自动排除同行工厂（`Litegear GmbH` 评 30 分 D 级跳过）、锁定定制面板灯进口商（`LED-Grosshandel` 评 88 分 A 级）并撰写针对性开发信与处理回信，完整实录见：
+👉 **[`examples/led-germany-case.md`](examples/led-germany-case.md)**
+
+---
+
+## 🚀 零门槛一键安装
+
+### 方式一：Windows 一键安装包（推荐，无需命令行基础）
+1. 在 GitHub 页面右上角点击 **[Releases](https://github.com/knoblebeguelin-eng/trade-lead-hunter/releases)** 下载最新 **`trade-lead-hunter-oneclick.zip`**（或点击绿色 `Code -> Download ZIP`），解压到任意文件夹。
+2. 双击运行 **`一键安装.bat`**：
+   - 若电脑未安装 Python，向导可一键调用系统 `winget` 自动安装 Python 3.12；
+   - 自动将技能部署到 Claude Code、OpenAI Codex、Google Antigravity 及通用 `~/.agents/skills`；
+   - 可按提示选择是否一键安装 Google 地图采集组件与**桌面快捷方式**。
+3. 日常使用：直接双击 **`启动客户面板.bat`**（或桌面“外贸猎客-客户管理面板”图标），浏览器即自动打开中文可视化客户管理系统！
+
+### 方式二：命令行安装（Windows / macOS / Linux）
 
 ```powershell
 git clone https://github.com/knoblebeguelin-eng/trade-lead-hunter.git
 cd trade-lead-hunter
-.\install.ps1                 # Windows：装到 Claude Code、Codex、Antigravity
-# ./install.sh                # macOS / Linux
+.\install.ps1                 # Windows（加 -WithMaps 可同时安装地图采集组件）
+# ./install.sh                # macOS / Linux（加 --with-maps 可同时安装地图采集组件）
 ```
 
-| AI 应用 | 安装位置 |
+| AI 应用 | 自动部署路径 |
 |---|---|
 | Claude Code | `~/.claude/skills/trade-lead-hunter` |
 | OpenAI Codex | `~/.codex/skills/trade-lead-hunter` |
 | Google Antigravity | `~/.gemini/config/skills/trade-lead-hunter` |
-| 只给某个项目用 | `.\install.ps1 -Project D:\path\to\project`（写入 `.agents/skills` 和 `.claude/skills`） |
+| 通用 Agent Skills 标准 | `~/.agents/skills/trade-lead-hunter` |
+| 仅当前项目生效 | `.\install.ps1 -Project D:\path\to\project` |
 
-其他支持 Agent Skills（`SKILL.md`）标准的应用，把 `skills/trade-lead-hunter` 文件夹复制到它的技能目录即可。
+---
 
-可选，启用 Google 地图采集：
-```
-pip install -r requirements-maps.txt
-python -m playwright install chromium
-```
+## 💬 怎么用
 
-## 💬 使用
+装好后在 AI 助手里直接用中文对话，或配合中文可视化面板使用：
 
-装好后直接对 AI 说：
-
-- "帮我开一个获客项目：我们做 LED 面板灯，目标德国和波兰的灯具批发商和进口商"
-- "用谷歌地图找迪拜的家具批发商，60 家"
-- "把新找到的客户都抓一下联系方式，然后按匹配度打分"
-- "给 A 级客户写开发信，先给我看 3 封"
-- "先演练一遍，没问题就发前 20 封"
-
-AI 会按五个阶段推进，每一步都会给你看结果：
+- **建项与找客户**：“帮我开一个获客项目：我们做商用 LED 面板灯，找德国和波兰的灯具进口商和批发商”
+- **地图采集**：“用谷歌地图找迪拜的家具批发商，60 家”
+- **提取与验邮箱**：“把新找到的客户都抓一下官网联系方式，跑一遍邮箱有效性验证，然后按匹配度打分”
+- **写信与发送**：“给 A 级且邮箱有效的客户写开发信，先给我看 3 封” → “先演练一遍，没问题就发前 20 封”
+- **查收件箱回信**：“帮我同步一下收件箱回信，看看有哪些高意向客户，给询价的客户起草回复”
+- **打开可视化面板**：“打开客户面板”（或双击 `启动客户面板.bat`）
 
 ```mermaid
 flowchart LR
-  A["0 建项目<br/>产品与客户画像"] --> B["1 找客户<br/>联网搜索 / 地图"]
-  B --> C["2 补全联系方式<br/>enrich.py"]
-  C --> D["3 打分分级<br/>AI 按评分表"]
-  D --> E["4 写开发信<br/>AI 写草稿"]
-  E --> F["5 发送<br/>send.py 演练→确认→发送"]
+  A["0 建项目<br/>产品与客户画像"] --> B["1 找客户<br/>多语种搜索 / 地图"]
+  B --> C["2 提取与验邮箱<br/>enrich + verify_emails"]
+  C --> D["3 证据化打分<br/>AI 五维评级"]
+  D --> E["4 写开发信<br/>AI 个性化草稿"]
+  E --> F["5 安全发送<br/>演练 → 确认 → SMTP"]
+  F --> G["6 收件箱闭环<br/>IMAP 回信与意向识别"]
 ```
 
-### 中文可视化面板
-
-不想看表格的话，对 AI 说“打开客户面板”，或者自己运行：
-
-```
-python skills/trade-lead-hunter/scripts/dashboard.py --root trade-leads
-```
-
-浏览器会打开 http://127.0.0.1:8765 ，可以：
-- 看概览：客户总数、找到邮箱数、各分级和各状态的数量、国家分布
-- 客户列表：搜索、按分级/状态/国家筛选、排序；点开看详情和官网快照，直接改分级、状态、备注
-- 开发信草稿：每封的检查结果一目了然，可直接修改
-- 发送记录、退订名单、导出 CSV
-
-面板只在你自己电脑上运行，别人访问不到；为了安全，**面板里不能发信**，发信仍走“演练 → 确认 → 发送”流程。
-
-### 数据放在哪
-
-每个项目一个文件夹（默认在当前目录的 `trade-leads/<项目名>/`）：
-
-```
-profile.md       产品与客户画像（开发信只能用这里写过的卖点）
-leads.csv        全部客户（Excel 可直接打开）
-pages/           官网文字快照（AI 打分用）
-drafts/          开发信草稿；发出后移到 drafts/sent/
-sent_log.csv     发送日志
-suppression.txt  退订 / 退信名单，永不再发
-smtp.json        邮箱 SMTP 配置（已在 .gitignore 中，不会提交）
-```
-
-### 脚本也可以手动用
+### 命令行工具速查（均可独立运行）
 
 ```bash
 S=skills/trade-lead-hunter/scripts
 python $S/leads.py init trade-leads/led-de
-python $S/leads.py add trade-leads/led-de --company "ACME GmbH" --website acme.de --country Germany --source web_search --source-url https://...
 python $S/maps_scraper.py "lighting wholesaler in Munich" --max 40 --campaign trade-leads/led-de --country Germany
-python $S/enrich.py trade-leads/led-de
-python $S/leads.py list trade-leads/led-de --sort score
-python $S/send.py trade-leads/led-de                 # 演练
-python $S/send.py trade-leads/led-de --send --limit 20
-python $S/leads.py export trade-leads/led-de --out output/leads.csv --grade A,B
+python $S/enrich.py trade-leads/led-de --workers 8
+python $S/verify_emails.py trade-leads/led-de --prune-invalid   # 独立校验邮箱语法/一次性邮箱/DNS MX
+python $S/send.py trade-leads/led-de                            # 默认演练预览（不发信）
+python $S/send.py trade-leads/led-de --send --limit 20          # 确认后正式限流发送（严格校验正整数边界）
+python $S/inbox.py fetch trade-leads/led-de --days 30           # 同步 IMAP 收件箱并识别客户回信意向
+python $S/dashboard.py --root trade-leads                       # 启动本地中文可视化 CRM 与看板
 ```
 
-## 📮 发送前必读
+---
 
-1. 尽量用**单独的发信域名或邮箱**，别用主域名发。
-2. 配好 **SPF / DKIM / DMARC**。
-3. **预热**：新邮箱第一周每天 10–20 封，之后逐周增加，每个邮箱每天不超过约 100 封。
-4. SMTP 密码用**授权码 / 应用专用密码**，自己填进 `smtp.json`，不要贴到聊天里。
-5. 遵守 CAN-SPAM / GDPR / CASL：签名写清公司和地址，提供退订方式，收到退订立即加入 `suppression.txt`。
+## 📮 发信送达率、数据核实与客观说明
 
-详见 [`references/sending.md`](skills/trade-lead-hunter/references/sending.md)。
+1. **发信域名与预热**：建议使用单独的外贸发信域名并配齐 **SPF / DKIM / DMARC**；新邮箱首周每天 10–20 封逐步预热，单邮箱日发不超过 100 封。`smtp.json` 请填写邮箱**授权码 / 应用专用密码**（详见 [`references/sending.md`](skills/trade-lead-hunter/references/sending.md)）。
+2. **关于数据核实与转化率的客观说明**：
+   - 本工具能显著缩短“海外找买家、筛同行、找邮箱、验域名 MX、写个性化开发信与分类回信”的重复人工时间，并坚持**不猜邮箱、不编客户、强制标注来源与待核实项**。
+   - 但 AI 联网检索结果、企业官网公开信息的时效性以及规则/AI 对采购意向的判定仍可能存在偏差，**重要大客户在正式报价与签约前仍建议人工核实背调**。
+   - 外贸最终成交率取决于产品竞争力、定价、认证、样品跟进与市场周期，任何获客工具都无法承诺固定成交转化比例。
 
 ## ⚖️ 合规与免责
 
-本项目只收集企业**公开发布**的商务联系方式，用于一对一的 B2B 商务沟通。使用 Google 地图等第三方服务时，请自行遵守其服务条款；
-遇到验证码脚本会直接停止，不会绕过。请遵守目标国家的反垃圾邮件和数据保护法规。作者不对滥用负责。
+本项目仅处理企业**公开发布**的商务联系信息，用于一对一相关性 B2B 商务沟通。遇到搜索引擎或目标网站验证码时脚本会立即合规停止，绝不绕过。使用时请遵守第三方平台条款及目标国家反垃圾邮件与数据保护法规（CAN-SPAM / GDPR / PECR / CASL），收到退订请求须立即停止联系。
 
 ## 📄 License
 

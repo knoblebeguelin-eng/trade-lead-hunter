@@ -21,10 +21,18 @@ SKILL_DIR = Path(__file__).resolve().parent.parent
 
 FIELDS = [
     "id", "company", "website", "domain", "country", "city", "address", "category",
-    "description", "emails", "phones", "whatsapp", "linkedin", "facebook", "instagram",
-    "twitter", "youtube", "tiktok", "contact_page", "contact_name", "contact_role",
-    "rating", "reviews", "source", "source_url", "score", "grade", "score_reason", "hook",
-    "status", "verified", "notes", "created_at", "updated_at",
+    "description", "emails", "email_check", "email_check_detail", "phones", "whatsapp",
+    "linkedin", "facebook", "instagram", "twitter", "youtube", "tiktok", "contact_page",
+    "contact_name", "contact_role", "rating", "reviews", "source", "source_url",
+    "score", "grade", "score_reason", "hook", "status", "reply_intent", "reply_summary",
+    "verified", "notes", "created_at", "updated_at",
+]
+
+EMAIL_CHECKS = ["", "valid", "risky", "invalid", "unknown"]
+
+REPLY_INTENTS = [
+    "", "interested", "question", "referral", "out_of_office",
+    "not_interested", "unsubscribe", "bounce", "needs_review",
 ]
 
 STATUSES = [
@@ -140,6 +148,10 @@ class Campaign:
         self.suppression = self.dir / "suppression.txt"
         self.profile = self.dir / "profile.md"
         self.smtp = self.dir / "smtp.json"
+        self.imap = self.dir / "imap.json"
+        self.email_verify_json = self.dir / "email_verification.json"
+        self.replies_csv = self.dir / "replies.csv"
+        self.replies_dir = self.dir / "replies"
 
     def ensure(self) -> None:
         for d in (self.dir, self.pages, self.drafts, self.sent_dir):

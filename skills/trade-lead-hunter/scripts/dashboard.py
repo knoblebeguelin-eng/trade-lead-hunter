@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
-"""Local Chinese web dashboard for your campaigns (stdlib only, localhost only).
+"""Local Chinese web CRM & outreach dashboard (stdlib only, localhost only).
 
   python dashboard.py                    # serves ./trade-leads on http://127.0.0.1:8765
   python dashboard.py --root D:/work/trade-leads --port 9000 --no-browser
 
-View stats, search/filter/sort leads, edit grade/status/notes, read website snapshots, review and
-edit drafts (with the same checks as send.py), see the sent log, manage the suppression list and
-export CSV. Sending email is deliberately NOT possible from the dashboard - use send.py.
+Full visual CRM: create campaigns, add/import/batch-edit/delete leads, switch between table and
+sales Kanban pipeline, run independent email DNS/MX verification, fetch/import inbox replies with
+buyer intent recognition, create/review/edit outreach drafts, edit campaign profile, manage
+suppression list and export CSV. Sending email is deliberately NOT possible from the dashboard.
 """
 from __future__ import annotations
 
 import argparse
+import base64
 import csv
 import io
 import json
 import re
+import shutil
 import sys
 import threading
 import webbrowser
@@ -23,12 +26,17 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import FIELDS, STATUSES, Campaign, int_range, now  # noqa: E402
+from _common import (EMAIL_CHECKS, FIELDS, REPLY_INTENTS, SKILL_DIR, STATUSES,  # noqa: E402
+                     Campaign, int_range, now, slug, split_list, upsert)
+import inbox as inbox_mod  # noqa: E402
+import leads as leads_mod  # noqa: E402
 import send as send_mod  # noqa: E402
+import verify_emails as verify_mod  # noqa: E402
 
 HTML_FILE = Path(__file__).resolve().parent / "dashboard.html"
 NAME_RE = re.compile(r"^[\w\-. ]{1,80}$", re.UNICODE)
 DRAFT_RE = re.compile(r"^[\w\-.@]{1,120}\.md$", re.UNICODE)
+REPLY_ID_RE = re.compile(r"^[\w\-.@]{1,140}$", re.UNICODE)
 EDITABLE = [f for f in FIELDS if f not in ("id", "domain", "created_at", "updated_at")]
 LOCK = threading.Lock()
 
@@ -53,17 +61,25 @@ def get_campaign(root: Path, name: str | None) -> Campaign:
 
 def stats(c: Campaign) -> dict:
     rows = c.load()
-    count = lambda key: {v: sum(1 for r in rows if (r[key] or "-") == v) for v in sorted({r[key] or "-" for r in rows})}
+    count = lambda key: {v: sum(1 for r in rows if (r.get(key) or "-") == v)
+                         for v in sorted({r.get(key) or "-" for r in rows})}
     log = send_mod.read_log(c)
+    replies = inbox_mod.load_replies(c)
+    pos_intents = {"interested", "question", "referral"}
     return {
         "total": len(rows),
         "with_email": sum(1 for r in rows if r["emails"]),
+        "verified_valid": sum(1 for r in rows if r.get("email_check") == "valid"),
         "by_status": count("status"),
         "by_grade": count("grade"),
         "by_country": count("country"),
+        "by_email_check": count("email_check"),
+        "by_intent": count("reply_intent"),
         "drafts": len(list(c.drafts.glob("*.md"))) if c.drafts.exists() else 0,
         "sent_total": len(log),
         "sent_today": sum(1 for r in log if r["date"] == send_mod.today()),
+        "replies_total": len(replies),
+        "positive_replies": sum(1 for r in replies if r.get("intent") in pos_intents),
     }
 
 
@@ -71,10 +87,11 @@ def drafts_info(c: Campaign) -> list[dict]:
     leads = {r["id"]: r for r in c.load()}
     log = send_mod.read_log(c)
     suppressed = c.suppressed()
+    verified_map = send_mod.load_verified_map(c)
     out, seen_to = [], set()
     for p in sorted(c.drafts.glob("*.md")):
         meta, body = send_mod.parse_draft(p)
-        errs, warns = send_mod.validate(p, meta, body, leads, log, suppressed)
+        errs, warns = send_mod.validate(p, meta, body, leads, log, suppressed, verified_map)
         to = meta.get("to", "").lower()
         if to and to in seen_to:
             errs.append(f"本批次中已有另一封草稿发给 {meta['to']}")
@@ -83,6 +100,29 @@ def drafts_info(c: Campaign) -> list[dict]:
                     "lead_id": meta.get("lead_id", ""), "followup": meta.get("followup", "0"),
                     "errors": errs, "warnings": warns, "words": len(re.findall(r"\w+", body))})
     return out
+
+
+def _validate_field(k: str, v: str) -> str:
+    if k not in EDITABLE:
+        raise ApiError(400, f"字段不可编辑: {k}")
+    v = str(v).strip()
+    if k == "status" and v not in STATUSES:
+        raise ApiError(400, f"状态无效: {v}")
+    if k == "email_check" and v not in EMAIL_CHECKS:
+        raise ApiError(400, f"邮箱验证状态无效: {v}")
+    if k == "reply_intent" and v not in REPLY_INTENTS:
+        raise ApiError(400, f"回信意向无效: {v}")
+    if k == "grade":
+        v = v.upper()
+        if v not in ("", "A", "B", "C", "D"):
+            raise ApiError(400, "分级只能是 A/B/C/D 或留空")
+    if k == "score" and v:
+        try:
+            if not 0 <= float(v) <= 100:
+                raise ValueError
+        except ValueError:
+            raise ApiError(400, "分数必须是 0-100 的数字")
+    return v
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -118,7 +158,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def body_json(self) -> dict:
         n = int(self.headers.get("Content-Length") or 0)
-        if n > 2_000_000:
+        if n > 5_000_000:
             raise ApiError(413, "请求过大")
         try:
             return json.loads(self.rfile.read(n) or b"{}")
@@ -151,15 +191,19 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(result)
         except ApiError as e:
             self.send_json({"error": str(e)}, e.status)
-        except SystemExit as e:  # e.g. invalid smtp.json raised inside send helpers
+        except SystemExit as e:
             self.send_json({"error": str(e.code)}, 400)
         except Exception as e:
             self.send_json({"error": f"{type(e).__name__}: {e}"}, 500)
 
     # ---------- GET api ----------
     def get_api_meta(self, q):
-        return {"root": str(self.root.resolve()), "campaigns": campaigns(self.root),
-                "fields": FIELDS, "editable": EDITABLE, "statuses": STATUSES}
+        return {
+            "root": str(self.root.resolve()), "campaigns": campaigns(self.root),
+            "fields": FIELDS, "editable": EDITABLE, "statuses": STATUSES,
+            "email_checks": [x for x in EMAIL_CHECKS if x],
+            "reply_intents": [x for x in REPLY_INTENTS if x],
+        }
 
     def get_api_stats(self, q):
         return stats(get_campaign(self.root, q.get("c")))
@@ -185,6 +229,16 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(404, "草稿不存在")
         return {"name": name, "content": (c.drafts / name).read_text(encoding="utf-8-sig")}
 
+    def get_api_replies(self, q):
+        return inbox_mod.load_replies(get_campaign(self.root, q.get("c")))
+
+    def get_api_reply(self, q):
+        c = get_campaign(self.root, q.get("c"))
+        rid = q.get("id", "")
+        if not REPLY_ID_RE.match(rid) or ".." in rid or not (c.replies_dir / f"{rid}.json").exists():
+            raise ApiError(404, "回信记录不存在")
+        return json.loads((c.replies_dir / f"{rid}.json").read_text(encoding="utf-8"))
+
     def get_api_log(self, q):
         return list(reversed(send_mod.read_log(get_campaign(self.root, q.get("c")))))
 
@@ -204,6 +258,9 @@ class Handler(BaseHTTPRequestHandler):
         if q.get("status"):
             s = set(q["status"].split(","))
             rows = [r for r in rows if r["status"] in s]
+        if q.get("email_check"):
+            ec = set(q["email_check"].split(","))
+            rows = [r for r in rows if r.get("email_check") in ec]
         buf = io.StringIO()
         w = csv.DictWriter(buf, fieldnames=FIELDS, extrasaction="ignore")
         w.writeheader()
@@ -213,6 +270,16 @@ class Handler(BaseHTTPRequestHandler):
         return None
 
     # ---------- POST api ----------
+    def post_api_campaign_create(self, q):
+        name = str(self.body_json().get("name", "")).strip()
+        if not name or not NAME_RE.match(name) or name in (".", "..") or ".." in name:
+            raise ApiError(400, "项目名称无效（请使用中英文、数字、短横线或下划线）")
+        c = Campaign(self.root / name)
+        c.ensure()
+        if not c.profile.exists():
+            shutil.copy(SKILL_DIR / "templates" / "profile.md", c.profile)
+        return {"ok": True, "name": name, "campaigns": campaigns(self.root)}
+
     def post_api_lead(self, q):
         c = get_campaign(self.root, q.get("c"))
         data = self.body_json()
@@ -222,25 +289,154 @@ class Handler(BaseHTTPRequestHandler):
         if not row:
             raise ApiError(404, f"客户不存在: {lid}")
         for k, v in changes.items():
-            if k not in EDITABLE:
-                raise ApiError(400, f"字段不可编辑: {k}")
-            v = str(v).strip()
-            if k == "status" and v not in STATUSES:
-                raise ApiError(400, f"状态无效: {v}")
-            if k == "grade":
-                v = v.upper()
-                if v not in ("", "A", "B", "C", "D"):
-                    raise ApiError(400, "分级只能是 A/B/C/D 或留空")
-            if k == "score" and v:
-                try:
-                    if not 0 <= float(v) <= 100:
-                        raise ValueError
-                except ValueError:
-                    raise ApiError(400, "分数必须是 0-100 的数字")
-            row[k] = v
+            row[k] = _validate_field(k, v)
         row["updated_at"] = now()
         c.save(rows)
         return row
+
+    def post_api_lead_add(self, q):
+        c = get_campaign(self.root, q.get("c"))
+        data = self.body_json()
+        rec: dict = {}
+        for k, v in data.items():
+            if k in EDITABLE and v not in (None, ""):
+                rec[k] = _validate_field(k, v)
+        if not rec.get("company") and not rec.get("website"):
+            raise ApiError(400, "请至少填写公司名称或官网网址")
+        rec.setdefault("source", "manual")
+        rows = c.load()
+        lid, res = upsert(rows, rec, overwrite=True)
+        c.save(rows)
+        row = next(r for r in rows if r["id"] == lid)
+        return {"ok": True, "id": lid, "result": res, "lead": row}
+
+    def post_api_lead_import(self, q):
+        c = get_campaign(self.root, q.get("c"))
+        data = self.body_json()
+        text = str(data.get("content", "")).lstrip("\ufeff").strip()
+        fmt = str(data.get("format", "csv")).lower()
+        default_source = str(data.get("source") or "manual_import").strip()
+        default_country = str(data.get("country") or "").strip()
+        if not text:
+            raise ApiError(400, "导入内容为空")
+        try:
+            if fmt in ("json", "jsonl") or text[0] in "[{":
+                if text[0] == "[":
+                    raw_recs = json.loads(text)
+                else:
+                    raw_recs = [json.loads(line) for line in text.splitlines() if line.strip()]
+            else:
+                raw_recs = list(csv.DictReader(io.StringIO(text)))
+        except Exception as e:
+            raise ApiError(400, f"解析失败：{e}")
+
+        rows = c.load()
+        st = {"added": 0, "merged": 0, "unchanged": 0, "skipped": 0}
+        for rec in raw_recs:
+            if not isinstance(rec, dict):
+                st["skipped"] += 1
+                continue
+            norm = {}
+            for k, v in rec.items():
+                if k is None:
+                    continue
+                key = leads_mod.ALIASES.get(k.strip().lower(), k.strip().lower())
+                if isinstance(v, list):
+                    v = ";".join(map(str, v))
+                if key in EDITABLE and v not in (None, ""):
+                    norm[key] = str(v).strip()
+            if default_source and not norm.get("source"):
+                norm["source"] = default_source
+            if default_country and not norm.get("country"):
+                norm["country"] = default_country
+            if not norm.get("company") and not norm.get("website"):
+                st["skipped"] += 1
+                continue
+            _, res = upsert(rows, norm)
+            st[res] += 1
+        c.save(rows)
+        st["total"] = len(rows)
+        return st
+
+    def post_api_lead_batch(self, q):
+        c = get_campaign(self.root, q.get("c"))
+        data = self.body_json()
+        ids = set(data.get("ids") or [])
+        action = data.get("action")
+        if not ids:
+            raise ApiError(400, "未选择客户")
+        rows = c.load()
+        if action == "delete":
+            kept = [r for r in rows if r["id"] not in ids]
+            removed = len(rows) - len(kept)
+            c.save(kept)
+            return {"ok": True, "affected": removed}
+        if action == "update":
+            changes = {k: _validate_field(k, v) for k, v in (data.get("changes") or {}).items()}
+            if not changes:
+                raise ApiError(400, "未指定修改内容")
+            affected = 0
+            for r in rows:
+                if r["id"] in ids:
+                    r.update(changes)
+                    r["updated_at"] = now()
+                    affected += 1
+            c.save(rows)
+            return {"ok": True, "affected": affected}
+        raise ApiError(400, f"未知批量操作: {action}")
+
+    def post_api_verify(self, q):
+        c = get_campaign(self.root, q.get("c"))
+        data = self.body_json()
+        ids = data.get("ids") or None
+        prune = bool(data.get("prune_invalid", False))
+        unverified = bool(data.get("only_unverified", False))
+        offline = bool(data.get("offline", False))
+        return verify_mod.verify_campaign(
+            c, workers=8, offline=offline, prune_invalid=prune,
+            only_unverified=unverified, only_ids=ids, timeout=5.0,
+        )
+
+    def post_api_draft_create(self, q):
+        c = get_campaign(self.root, q.get("c"))
+        data = self.body_json()
+        lead_id = str(data.get("lead_id") or "").strip()
+        to = str(data.get("to") or "").strip()
+        subject = str(data.get("subject") or "").strip()
+        body = str(data.get("body") or "").strip()
+        followup = int(data.get("followup") or 0)
+        base_name = str(data.get("name") or lead_id or slug(to.split("@")[0] if to else "draft")).strip()
+        if not base_name.endswith(".md"):
+            base_name += ".md"
+        if not DRAFT_RE.match(base_name) or ".." in base_name:
+            base_name = slug(base_name[:-3]) + ".md"
+        c.ensure()
+        target = c.drafts / base_name
+        if target.exists() and not data.get("overwrite"):
+            stem = base_name[:-3]
+            idx = 2
+            while (c.drafts / f"{stem}_{idx}.md").exists():
+                idx += 1
+            base_name = f"{stem}_{idx}.md"
+            target = c.drafts / base_name
+        if not to and lead_id:
+            lead = next((r for r in c.load() if r["id"] == lead_id), None)
+            if lead and lead.get("emails"):
+                to = split_list(lead["emails"])[0]
+        content = (
+            f"---\nto: {to}\nlead_id: {lead_id}\nsubject: {subject or 'Inquiry'}\nfollowup: {followup}\n---\n"
+            + (body or "Hi team,\n\n\n\nBest regards,\n")
+            + "\n"
+        )
+        target.write_text(content, encoding="utf-8")
+        if lead_id:
+            rows = c.load()
+            lead = next((r for r in rows if r["id"] == lead_id), None)
+            if lead and lead["status"] in ("new", "enriched", "scored"):
+                lead["status"] = "drafted"
+                lead["updated_at"] = now()
+                c.save(rows)
+        return {"ok": True, "name": base_name}
 
     def post_api_draft(self, q):
         c = get_campaign(self.root, q.get("c"))
@@ -262,6 +458,44 @@ class Handler(BaseHTTPRequestHandler):
         trash.mkdir(exist_ok=True)
         (c.drafts / name).replace(trash / f"{send_mod.today()}_{name}")  # soft delete
         return {"ok": True}
+
+    def post_api_profile(self, q):
+        c = get_campaign(self.root, q.get("c"))
+        text = str(self.body_json().get("text", ""))
+        c.profile.write_text(text.replace("\r\n", "\n"), encoding="utf-8")
+        return {"ok": True}
+
+    def post_api_inbox_fetch(self, q):
+        c = get_campaign(self.root, q.get("c"))
+        data = self.body_json()
+        days = max(1, min(365, int(data.get("days") or 30)))
+        max_msgs = max(1, min(1000, int(data.get("max") or 150)))
+        cfg = inbox_mod.load_imap_config(c)
+        raw = inbox_mod.fetch_imap_raw(cfg, days=days, max_msgs=max_msgs)
+        return inbox_mod.process_messages(c, raw, self_email=cfg.get("self_email", ""))
+
+    def post_api_inbox_import(self, q):
+        c = get_campaign(self.root, q.get("c"))
+        items = self.body_json().get("files") or []
+        if not items:
+            raise ApiError(400, "未选择 .eml 邮件文件")
+        raws = [base64.b64decode(it["b64"]) for it in items if it.get("b64")]
+        cfg = inbox_mod.load_imap_config(c)
+        return inbox_mod.process_messages(c, raws, self_email=cfg.get("self_email", ""))
+
+    def post_api_reply_intent(self, q):
+        c = get_campaign(self.root, q.get("c"))
+        data = self.body_json()
+        try:
+            rec = inbox_mod.set_reply_intent(
+                c, str(data.get("reply_id") or ""), str(data.get("intent") or ""),
+                summary=data.get("summary"), status=data.get("status") or None,
+            )
+        except LookupError as e:
+            raise ApiError(404, str(e))
+        except ValueError as e:
+            raise ApiError(400, str(e))
+        return rec
 
     def post_api_suppress(self, q):
         c = get_campaign(self.root, q.get("c"))

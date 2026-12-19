@@ -2,12 +2,15 @@
 name: trade-lead-hunter
 description: >-
   外贸获客全流程技能（Foreign-trade B2B lead generation）。当用户想找海外客户/买家/进口商/
-  分销商、做客户背调、从官网提取邮箱电话社媒、给潜在客户打分分级、写英文开发信或批量发送开发信时使用。
+  分销商、做客户背调、从官网提取邮箱电话社媒、验证邮箱有效性、给潜在客户打分分级、写英文开发信、
+  批量发送开发信、拉取收件箱回信识别客户意向或打开可视化客户管理面板时使用。
   Use when the user wants to find overseas B2B buyers, importers, distributors or wholesalers,
-  scrape Google Maps for businesses, enrich leads with emails/phones/socials, score and grade
-  leads against an ideal customer profile, write personalized cold emails, or send them via SMTP.
+  scrape Google Maps for businesses, enrich leads with emails/phones/socials, verify email validity
+  (DNS MX, disposable, role, typos), score and grade leads against an ideal customer profile,
+  write personalized cold emails, send them via SMTP, fetch IMAP replies and classify buyer intent,
+  or manage leads visually in the Chinese web CRM dashboard.
   No LLM API key needed: the host AI does all reasoning; bundled Python scripts do the crawling,
-  storage and sending.
+  verification, storage, inbox sync and sending.
 ---
 
 # Trade Lead Hunter · 外贸猎客
@@ -46,8 +49,11 @@ trade-leads/<campaign>/
 ├── drafts/<id>.md    # outreach drafts you write (front matter + body)
 ├── drafts/sent/      # drafts moved here after sending
 ├── sent_log.csv      # every email sent (send.py)
+├── email_verification.json # per-address DNS MX / disposable / typo report (verify_emails.py)
+├── replies.csv       # matched customer replies & buyer intent (inbox.py)
+├── replies/<id>.json # full reply text & stripped customer message (inbox.py)
 ├── suppression.txt   # emails/domains that must never be contacted (unsubscribes, bounces)
-└── smtp.json         # SMTP settings (never commit / never print the password)
+└── smtp.json         # SMTP/IMAP settings (never commit / never print the password)
 ```
 
 ## Workflow
@@ -83,15 +89,19 @@ Read `references/lead-sources.md` for the query playbook.
 
 Aim for quality over volume: 30 well-matched leads beat 500 random ones.
 
-### Stage 2 · Enrich contacts
+### Stage 2 · Enrich & verify contacts
 ```
 python "<SKILL_DIR>/scripts/enrich.py" trade-leads/<c> --workers 8
+python "<SKILL_DIR>/scripts/verify_emails.py" trade-leads/<c> --prune-invalid
 ```
-Visits each lead's homepage plus contact/about/impressum pages, extracts emails (incl. obfuscated
-and Cloudflare-protected), phones, WhatsApp and social links, and saves a text snapshot to
-`pages/<id>.txt`. Options: `--status new` (default), `--all`, `--id <id>`, `--max-pages 6`.
-Leads that end in `status=error` (site down, or protected by a bot challenge — never bypassed) can be
-checked manually with your own browse tool; add any contacts you find with `leads.py update`.
+- `enrich.py` visits each lead's homepage plus contact/about/impressum pages, extracts emails
+  (incl. obfuscated and Cloudflare-protected), phones, WhatsApp and social links, and saves a text
+  snapshot to `pages/<id>.txt`. Options: `--status new` (default), `--all`, `--id <id>`, `--max-pages 6`.
+  Leads that end in `status=error` (site down, or protected by a bot challenge — never bypassed) can be
+  checked manually with your own browse tool; add any contacts you find with `leads.py update`.
+- `verify_emails.py` independently checks RFC syntax, domain typos (`gmial.com`), disposable mail
+  providers, blocked roles (`noreply@`, `privacy@`), and real DNS MX / Null-MX / NXDOMAIN records
+  (immune to `198.18.0.0/15` Fake-IP proxies), ranking valid corporate emails first.
 
 ### Stage 3 · Score & grade (you do this)
 For each `enriched` lead: read `profile.md` and `pages/<id>.txt` (do extra web research if the
@@ -131,13 +141,24 @@ python "<SKILL_DIR>/scripts/send.py" trade-leads/<c> --send --limit 20  # real s
 send.py enforces: suppression list, no duplicate sends, daily cap, random delay between mails,
 opt-out footer, and logs to `sent_log.csv` while updating lead status to `sent`.
 
-### Follow-up & maintenance
-- **Visual dashboard (中文面板)**: `python "<SKILL_DIR>/scripts/dashboard.py" --root trade-leads` opens
-  http://127.0.0.1:8765 — stats, searchable lead table, edit grade/status/notes, website snapshots,
-  draft review/edit with live checks, sent log, suppression list, CSV export. Localhost only; it cannot
-  send email. Offer it to the user whenever they want to browse or review results themselves.
-- Replies / bounces / unsubscribes: `leads.py update <c> <id> --set status=replied` (or `bounced`,
-  `unsubscribed`) and add unsubscribes/bounces with `leads.py suppress <c> email@x.com`.
+### Stage 6 · Inbox sync, reply intent & visual CRM
+- **Fetch & classify customer replies (`inbox.py`)**:
+  ```
+  python "<SKILL_DIR>/scripts/inbox.py" fetch trade-leads/<c> --days 30
+  python "<SKILL_DIR>/scripts/inbox.py" list trade-leads/<c> --pending-ai
+  ```
+  Reuses `smtp.json` credentials (auto-infers IMAP host, or reads `imap.json`), strips quoted
+  cold-email text, auto-suppresses bounces & unsubscribes, extracts referred colleague emails, and
+  classifies replies (`interested`, `question`, `referral`, `out_of_office`, `not_interested`,
+  `unsubscribe`, `bounce`). For every `--pending-ai` reply, run `inbox.py show <c> <reply_id>`, read
+  the buyer's exact message yourself, refine intent/summary with
+  `inbox.py set-intent <c> <reply_id> --intent ... --summary "..." [--status meeting]`, and offer to
+  draft a tailored reply!
+- **Visual CRM dashboard (中文客户管理面板)**:
+  `python "<SKILL_DIR>/scripts/dashboard.py" --root trade-leads` opens http://127.0.0.1:8765 —
+  create campaigns, add/import/batch-edit/delete leads, switch between list table and **Sales Kanban
+  pipeline**, verify emails, review/edit drafts, view & classify inbox replies, edit `profile.md`,
+  manage suppression list and export CSV. Localhost only; it cannot send email.
 - Follow-up emails (3–5 days, then 7–10 days later): write new drafts with `followup: 1` in the front
   matter; send.py allows re-sending to the same address only for follow-up drafts.
 - Export for Excel: `leads.py export <c> --out leads_export.csv [--grade A,B]`.
@@ -146,10 +167,12 @@ opt-out footer, and logs to `sent_log.csv` while updating lead status to `sent`.
 
 | Script | Purpose |
 |---|---|
-| `leads.py init/add/import/update/list/stats/export/suppress` | Lead database (CSV), dedupe by domain |
+| `leads.py init/add/import/update/list/show/stats/export/delete/suppress` | Lead database (CSV), dedupe by domain |
 | `enrich.py` | Crawl websites → emails, phones, socials, page snapshot |
+| `verify_emails.py` | Independent email verifier (syntax, typo, disposable, DNS MX / Null-MX) |
 | `maps_scraper.py` | Google Maps search → business listings (optional, Playwright) |
 | `send.py` | Validate drafts, dry run, rate-limited SMTP sending |
-| `dashboard.py` | Local Chinese web dashboard (view/edit leads & drafts, export) |
+| `inbox.py fetch/import-eml/list/show/set-intent` | IMAP reply & bounce sync + buyer intent recognition |
+| `dashboard.py` | Local Chinese visual CRM, Kanban board, email verifier & inbox UI |
 
 Run any script with `-h` for all options.

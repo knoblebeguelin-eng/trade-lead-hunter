@@ -3,58 +3,91 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>外贸猎客 · 客户面板</title>
+<title>外贸猎客 · 可视化客户管理面板</title>
 <style>
-  :root{--bg:#f5f6f8;--card:#fff;--line:#e4e7ec;--text:#1d2939;--muted:#667085;--pri:#1570ef;--pri-weak:#eff8ff;
-        --ok:#12b76a;--warn:#f79009;--err:#f04438;--A:#12b76a;--B:#2e90fa;--C:#f79009;--D:#98a2b3}
+  :root{--bg:#f4f6f9;--card:#fff;--line:#e4e7ec;--text:#1d2939;--muted:#667085;--pri:#1570ef;--pri-weak:#eff8ff;
+        --ok:#12b76a;--ok-bg:#ecfdf3;--warn:#dc6803;--warn-bg:#fffaeb;--err:#d92d20;--err-bg:#fef3f2;
+        --A:#12b76a;--B:#2e90fa;--C:#f79009;--D:#98a2b3}
   *{box-sizing:border-box}
   body{margin:0;font:14px/1.5 -apple-system,"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;background:var(--bg);color:var(--text)}
-  header{display:flex;align-items:center;gap:16px;padding:12px 24px;background:#101828;color:#fff}
-  header h1{font-size:17px;margin:0;font-weight:600}
-  header select{padding:6px 10px;border-radius:6px;border:0;font-size:14px;min-width:200px;color:var(--text);background:#fff}
-  header .root{color:#98a2b3;font-size:12px;margin-left:auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:45%}
-  nav{display:flex;gap:4px;padding:0 24px;background:#fff;border-bottom:1px solid var(--line)}
-  nav button{border:0;background:none;padding:12px 14px;font-size:14px;color:var(--muted);cursor:pointer;border-bottom:2px solid transparent}
+  header{display:flex;align-items:center;gap:12px;padding:12px 24px;background:#101828;color:#fff}
+  header h1{font-size:17px;margin:0;font-weight:600;letter-spacing:.2px}
+  header select{padding:6px 10px;border-radius:6px;border:0;font-size:14px;min-width:190px;color:var(--text);background:#fff}
+  header .hbtn{padding:6px 12px;border-radius:6px;border:1px solid #344054;background:#1d2939;color:#fff;cursor:pointer;font-size:13px}
+  header .hbtn:hover{background:#344054}
+  header .root{color:#98a2b3;font-size:12px;margin-left:auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:42%}
+  nav{display:flex;gap:4px;padding:0 24px;background:#fff;border-bottom:1px solid var(--line);overflow-x:auto}
+  nav button{border:0;background:none;padding:12px 14px;font-size:14px;color:var(--muted);cursor:pointer;border-bottom:2px solid transparent;white-space:nowrap}
   nav button.on{color:var(--pri);border-color:var(--pri);font-weight:600}
-  main{padding:20px 24px;max-width:1500px;margin:0 auto}
+  main{padding:20px 24px;max-width:1560px;margin:0 auto}
   .cards{display:grid;grid-template-columns:repeat(6,1fr);gap:12px;margin-bottom:18px}
   @media(max-width:1100px){.cards{grid-template-columns:repeat(3,1fr)}}
   @media(max-width:600px){.cards{grid-template-columns:repeat(2,1fr)}}
   .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
-  .card .n{font-size:26px;font-weight:700}.card .l{color:var(--muted);font-size:13px}
+  .card .n{font-size:25px;font-weight:700}.card .l{color:var(--muted);font-size:13px}
+  .card .sub{color:var(--ok);font-size:12px;margin-top:2px}
   .panel{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px}
   .panel h3{margin:0 0 12px;font-size:15px}
-  .bars div{display:flex;align-items:center;gap:8px;margin:5px 0}
-  .bars span.k{width:110px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .bars div{display:flex;align-items:center;gap:8px;margin:6px 0}
+  .bars span.k{width:115px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .bars span.b{height:14px;background:var(--pri);border-radius:3px;min-width:2px}
-  .grid2{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+  .grid2{display:grid;grid-template-columns:repeat(2,1fr);gap:16px}
   @media(max-width:860px){.grid2{grid-template-columns:1fr}}
   .toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}
-  input,select,textarea{font:inherit;padding:7px 10px;border:1px solid var(--line);border-radius:6px;background:#fff}
-  input[type=search]{min-width:240px}
-  button.btn{padding:7px 14px;border-radius:6px;border:1px solid var(--line);background:#fff;cursor:pointer;font:inherit}
+  .batchbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:9px 14px;margin-bottom:12px;background:var(--pri-weak);border:1px solid #b2ddff;border-radius:8px}
+  input,select,textarea{font:inherit;padding:6px 10px;border:1px solid var(--line);border-radius:6px;background:#fff;color:var(--text)}
+  input[type=search]{min-width:220px}
+  button.btn{padding:6px 13px;border-radius:6px;border:1px solid var(--line);background:#fff;color:var(--text);cursor:pointer;font:inherit}
+  button.btn:hover{background:#f9fafb}
   button.pri{background:var(--pri);color:#fff;border-color:var(--pri)}
-  button.danger{color:var(--err)}
+  button.pri:hover{background:#175cd3}
+  button.danger{color:var(--err);border-color:#fecdca}
+  button.seg{border-radius:0}
+  .segwrap{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden}
+  .segwrap button{border:0;border-right:1px solid var(--line);background:#fff;padding:6px 12px;cursor:pointer;font:inherit;color:var(--muted)}
+  .segwrap button:last-child{border-right:0}
+  .segwrap button.on{background:var(--pri);color:#fff;font-weight:600}
   table{width:100%;border-collapse:collapse;background:#fff}
   th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
-  th{background:#f9fafb;font-weight:600;color:var(--muted);cursor:pointer;user-select:none;white-space:nowrap;position:sticky;top:0}
+  th{background:#f9fafb;font-weight:600;color:var(--muted);cursor:pointer;user-select:none;white-space:nowrap;position:sticky;top:0;z-index:1}
   tbody tr:hover{background:var(--pri-weak);cursor:pointer}
-  .tablewrap{max-height:calc(100vh - 230px);overflow:auto;border:1px solid var(--line);border-radius:10px}
-  .g{display:inline-block;min-width:22px;text-align:center;border-radius:4px;color:#fff;font-weight:700;padding:0 6px}
+  .tablewrap{max-height:calc(100vh - 265px);overflow:auto;border:1px solid var(--line);border-radius:10px;background:#fff}
+  .g{display:inline-block;min-width:22px;text-align:center;border-radius:4px;color:#fff;font-weight:700;padding:0 6px;font-size:12px}
   .gA{background:var(--A)}.gB{background:var(--B)}.gC{background:var(--C)}.gD{background:var(--D)}
   .tag{display:inline-block;padding:1px 8px;border-radius:10px;background:#f2f4f7;font-size:12px;white-space:nowrap}
+  .badge{display:inline-block;padding:1px 7px;border-radius:10px;font-size:11.5px;font-weight:500;white-space:nowrap}
+  .b-ok{background:var(--ok-bg);color:#027a48;border:1px solid #a6f4c5}
+  .b-warn{background:var(--warn-bg);color:#b54708;border:1px solid #fedf89}
+  .b-err{background:var(--err-bg);color:#b42318;border:1px solid #fecdca}
+  .b-info{background:#eff8ff;color:#175cd3;border:1px solid #b2ddff}
+  .b-muted{background:#f2f4f7;color:#475467}
   .muted{color:var(--muted)} .small{font-size:12px}
   .err{color:var(--err)} .warn{color:var(--warn)} .ok{color:var(--ok)}
-  .drawer{position:fixed;top:0;right:0;width:min(720px,100%);height:100%;background:#fff;box-shadow:-8px 0 30px rgba(0,0,0,.15);
+  /* Kanban */
+  .kanban{display:flex;gap:12px;overflow-x:auto;padding-bottom:10px;min-height:calc(100vh - 260px)}
+  .kcol{min-width:205px;max-width:230px;flex:0 0 212px;background:#eef1f6;border-radius:10px;padding:9px;display:flex;flex-direction:column;max-height:calc(100vh - 255px)}
+  .kcol .khd{display:flex;justify-content:space-between;align-items:center;font-weight:600;padding:4px 6px 8px;font-size:13.5px}
+  .kcol .klist{overflow-y:auto;flex:1;display:flex;flex-direction:column;gap:8px}
+  .kcard{background:#fff;border:1px solid var(--line);border-radius:8px;padding:10px 11px;cursor:pointer;box-shadow:0 1px 2px rgba(16,24,40,.04)}
+  .kcard:hover{border-color:var(--pri)}
+  .kcard .ktop{display:flex;align-items:center;gap:6px;margin-bottom:4px}
+  .kcard .ktitle{font-weight:600;font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+  .kcard .kmoves{display:flex;gap:4px;margin-top:7px;justify-content:flex-end}
+  .kcard .kmoves button{font-size:11.5px;padding:2px 7px;border-radius:4px;border:1px solid var(--line);background:#f9fafb;cursor:pointer}
+  .kcard .kmoves button:hover{background:var(--pri-weak);border-color:var(--pri)}
+  /* Drawer */
+  .drawer{position:fixed;top:0;right:0;width:min(760px,100%);height:100%;background:#fff;box-shadow:-8px 0 30px rgba(0,0,0,.16);
           transform:translateX(100%);transition:transform .2s;z-index:10;display:flex;flex-direction:column}
   .drawer.open{transform:none}
-  .drawer .hd{padding:14px 18px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px}
-  .drawer .hd h2{margin:0;font-size:16px;flex:1;overflow:hidden;text-overflow:ellipsis}
+  .drawer .hd{padding:14px 18px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px}
+  .drawer .hd h2{margin:0;font-size:16px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .drawer .bd{padding:16px 18px;overflow:auto;flex:1}
   .kv{display:grid;grid-template-columns:110px 1fr;gap:6px 12px;margin-bottom:14px}
   .kv b{color:var(--muted);font-weight:500}
   .kv div{word-break:break-all}
-  .edit{display:grid;grid-template-columns:110px 1fr;gap:8px 12px;align-items:center;margin-bottom:14px}
+  .edit{display:grid;grid-template-columns:105px 1fr;gap:8px 12px;align-items:center;margin-bottom:14px}
+  .edit2{display:grid;grid-template-columns:95px 1fr 95px 1fr;gap:8px 10px;align-items:center;margin-bottom:14px}
+  @media(max-width:640px){.edit2{grid-template-columns:95px 1fr}}
   pre{white-space:pre-wrap;word-break:break-word;background:#f9fafb;border:1px solid var(--line);border-radius:8px;padding:12px;font-size:12.5px;max-height:420px;overflow:auto}
   textarea.draft{width:100%;height:55vh;font-family:Consolas,"Microsoft YaHei",monospace;font-size:13px}
   .toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#101828;color:#fff;padding:10px 18px;border-radius:8px;opacity:0;transition:opacity .2s;z-index:20;pointer-events:none}
@@ -66,40 +99,42 @@
 </head>
 <body>
 <header>
-  <h1>🎯 外贸猎客 · 客户面板</h1>
+  <h1>🎯 外贸猎客 · 客户管理面板</h1>
   <select id="camp"></select>
+  <button class="hbtn" id="newcamp">+ 新建项目</button>
   <span class="root" id="root"></span>
 </header>
 <nav id="tabs">
   <button data-t="overview" class="on">概览</button>
-  <button data-t="leads">客户</button>
+  <button data-t="leads">客户管理</button>
   <button data-t="drafts">开发信草稿</button>
+  <button data-t="inbox">收件箱与意向</button>
   <button data-t="log">发送记录</button>
   <button data-t="supp">退订名单</button>
   <button data-t="profile">项目画像</button>
 </nav>
 <main id="view"></main>
-<aside class="drawer" id="drawer"><div class="hd"><h2 id="dtitle"></h2><button class="btn" id="dclose">关闭</button></div><div class="bd" id="dbody"></div></aside>
+<aside class="drawer" id="drawer"><div class="hd"><h2 id="dtitle"></h2><div id="dacts" style="display:flex;gap:6px"></div><button class="btn" id="dclose">关闭</button></div><div class="bd" id="dbody"></div></aside>
 <div class="toast" id="toast"></div>
 
 <script>
 "use strict";
 const ST = {new:"新线索",enriched:"已补全",scored:"已打分",drafted:"已写信",sent:"已发送",replied:"已回复",meeting:"约谈中",won:"已成交",bounced:"退信",unsubscribed:"已退订",skip:"不合适",error:"抓取失败"};
-const FIELD_CN = {company:"公司",website:"官网",country:"国家",city:"城市",address:"地址",category:"类型",description:"简介",emails:"邮箱",phones:"电话",whatsapp:"WhatsApp",linkedin:"LinkedIn",facebook:"Facebook",instagram:"Instagram",twitter:"X/Twitter",youtube:"YouTube",tiktok:"TikTok",contact_page:"联系页",contact_name:"联系人",contact_role:"职位",rating:"评分",reviews:"评论数",source:"来源",source_url:"来源链接",score:"分数",grade:"分级",score_reason:"打分依据",hook:"开信切入点",status:"状态",verified:"联系方式来源",notes:"备注",created_at:"创建时间",updated_at:"更新时间"};
-let META=null, CAMP="", LEADS=[], TAB="overview", SORT={k:"score",d:-1};
-const $ = s => document.querySelector(s);
-const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const safeUrl = u => /^https?:\/\//i.test(u||"") ? esc(u) : "";
-const link = (u, label) => safeUrl(u) ? `<a href="${safeUrl(u)}" target="_blank" rel="noopener noreferrer">${esc(label||u)}</a>` : esc(u);
-const SRC = {web_search:"AI 联网搜索",google_maps:"谷歌地图",manual:"手动添加",test:"测试"};
-const VER = {site:"对方官网上找到",no:"未核实",yes:"已核实"};
-const grade = g => g ? `<span class="g g${esc(g)}">${esc(g)}</span>` : '<span class="muted">-</span>';
-const stTag = s => `<span class="tag">${esc(ST[s]||s||"-")}</span>`;
+const KANBAN_COLS = ["new","enriched","scored","drafted","sent","replied","meeting","won"];
+const EC_CN = {valid:"✓ MX有效",risky:"! 风险(无MX)",invalid:"✗ 无效邮箱",unknown:"? 未知","-":"未验证","":"未验证"};
+const INTENT_CN = {interested:"🔥 高意向询盘",question:"❓ 询问细节",referral:"👉 转交采购",out_of_office:"🏖️ 自动回复",not_interested:"🙅 无意向",unsubscribe:"🚫 要求退订",bounce:"⚠️ 系统退信",needs_review:"👀 待确认"};
+const INTENT_CLS = {interested:"b-ok",question:"b-info",referral:"b-info",out_of_office:"b-muted",not_interested:"b-warn",unsubscribe:"b-err",bounce:"b-err",needs_review:"b-warn"};
+const FIELD_CN = {company:"公司",website:"官网",country:"国家",city:"城市",address:"地址",category:"类型",description:"简介",emails:"邮箱",email_check:"邮箱验证",email_check_detail:"验证详情",phones:"电话",whatsapp:"WhatsApp",linkedin:"LinkedIn",facebook:"Facebook",instagram:"Instagram",twitter:"X/Twitter",youtube:"YouTube",tiktok:"TikTok",contact_page:"联系页",contact_name:"联系人",contact_role:"职位",rating:"评分",reviews:"评论数",source:"来源",source_url:"来源链接",score:"分数",grade:"分级",score_reason:"打分依据",hook:"开信切入点",status:"状态",reply_intent:"回信意向",reply_summary:"回信摘要",verified:"联系方式来源",notes:"备注",created_at:"创建时间",updated_at:"更新时间"};
+const SRC = {web_search:"AI 联网搜索",google_maps:"谷歌地图",manual:"手动添加",manual_import:"文件导入",test:"测试"};
+const VER = {site:"对方官网上找到",mx:"DNS MX已验证",no:"未核实",yes:"已核实"};
 const MSG_CN = [
   [/^missing 'to'$/, "缺少收件人 to"],
   [/^invalid single address in 'to': (.*)$/, "收件人地址无效（只能填一个）：$1"],
   [/^address type should not be cold-emailed: (.*)$/, "这类地址不应发开发信（如 privacy@ / noreply@ / jobs@）：$1"],
-  [/^suppressed: (.*)$/, "在退订名单中：$1"],
+  [/^email verification failed \(([^)]+)\): ([^(]+?)(?: \(did you mean ([^)]+)\?\))?$/, (m,r,e,sug)=>`邮箱未通过校验（${r==="disposable"?"一次性临时邮箱":r==="typo_domain"?"域名拼写错误":r}）：${e}${sug?"，是否应为 "+sug+"？":""}`],
+  [/^email domain cannot receive mail \(([^)]+)\): (.*)$/, "收件域名无法收信（$1）：$2"],
+  [/^email domain has no MX record \(([^)]+)\); bounce risk$/, "收件域名无独立 MX 记录（$1），存在退信风险"],
+  [/^suppressed: (.*)$/, "在退订黑名单中：$1"],
   [/^missing 'subject'$/, "缺少主题 subject"],
   [/^lead_id '(.*)' not found in leads.csv$/, "客户库里找不到 lead_id：$1"],
   [/^lead status is '(.*)'$/, (m,s)=>`客户状态为“${ST[s]||s}”，不应再发`],
@@ -114,7 +149,25 @@ const MSG_CN = [
   [/^paragraph looks hard-wrapped.*$/, "段落里有手动换行（每段请写成一行，否则对方收到会句子中间断开）"],
 ];
 const cn = msg => { for(const [re,rep] of MSG_CN){ if(re.test(msg)) return msg.replace(re, rep) } return msg };
-function toast(msg){const t=$("#toast");t.textContent=msg;t.classList.add("show");clearTimeout(t._h);t._h=setTimeout(()=>t.classList.remove("show"),2200)}
+
+let META=null, CAMP="", LEADS=[], TAB="overview", LEAD_MODE="table", SORT={k:"score",d:-1}, SELECTED=new Set();
+const $ = s => document.querySelector(s);
+const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const safeUrl = u => /^https?:\/\//i.test(u||"") ? esc(u) : "";
+const link = (u, label) => safeUrl(u) ? `<a href="${safeUrl(u)}" target="_blank" rel="noopener noreferrer">${esc(label||u)}</a>` : esc(u);
+const grade = g => g ? `<span class="g g${esc(g)}">${esc(g)}</span>` : '<span class="muted">-</span>';
+const stTag = s => `<span class="tag">${esc(ST[s]||s||"-")}</span>`;
+function ecBadge(ec){
+  if(ec==="valid") return '<span class="badge b-ok">✓ MX有效</span>';
+  if(ec==="risky") return '<span class="badge b-warn">! 无MX</span>';
+  if(ec==="invalid") return '<span class="badge b-err">✗ 无效</span>';
+  return "";
+}
+function intentBadge(it){
+  if(!it || !INTENT_CN[it]) return "";
+  return `<span class="badge ${INTENT_CLS[it]||'b-muted'}">${esc(INTENT_CN[it])}</span>`;
+}
+function toast(msg){const t=$("#toast");t.textContent=msg;t.classList.add("show");clearTimeout(t._h);t._h=setTimeout(()=>t.classList.remove("show"),2500)}
 async function api(path, body){
   const opt = body===undefined ? {} : {method:"POST",headers:{"Content-Type":"application/json","X-TLH":"1"},body:JSON.stringify(body)};
   const r = await fetch(path, opt); const j = await r.json().catch(()=>({error:"响应解析失败"}));
@@ -122,32 +175,54 @@ async function api(path, body){
 }
 const q = p => `${p}${p.includes("?")?"&":"?"}c=${encodeURIComponent(CAMP)}`;
 
-async function init(){
+async function init(selectCamp){
   META = await api("/api/meta");
   $("#root").textContent = "数据目录：" + META.root;
+  $("#newcamp").onclick = openNewCampaignModal;
   const sel = $("#camp");
   if(!META.campaigns.length){
     sel.innerHTML = "<option>（暂无项目）</option>";
-    $("#view").innerHTML = `<div class="empty">在数据目录下还没有获客项目。<br>先让 AI 帮你“开一个获客项目”，或运行：<br><code>python leads.py init trade-leads/我的项目</code></div>`;
+    $("#view").innerHTML = `<div class="empty">在数据目录下还没有获客项目。<br><br><button class="btn pri" id="empty_new">+ 立即新建第一个获客项目</button></div>`;
+    $("#empty_new").onclick = openNewCampaignModal;
     return;
   }
   sel.innerHTML = META.campaigns.map(c=>`<option>${esc(c)}</option>`).join("");
-  const saved = localStorage.getItem("tlh_camp"); CAMP = META.campaigns.includes(saved) ? saved : META.campaigns[0];
+  const saved = selectCamp || localStorage.getItem("tlh_camp");
+  CAMP = META.campaigns.includes(saved) ? saved : META.campaigns[0];
   sel.value = CAMP;
-  sel.onchange = () => {CAMP = sel.value; localStorage.setItem("tlh_camp", CAMP); render()};
+  sel.onchange = () => {CAMP = sel.value; SELECTED.clear(); localStorage.setItem("tlh_camp", CAMP); render()};
   document.querySelectorAll("#tabs button").forEach(b=>b.onclick=()=>{TAB=b.dataset.t;document.querySelectorAll("#tabs button").forEach(x=>x.classList.toggle("on",x===b));render()});
   render();
 }
+function openNewCampaignModal(){
+  openDrawer("新建外贸获客项目", `
+    <div class="edit">
+      <b>项目名称</b><input id="nc_name" placeholder="例如：LED面板灯-德国 或 家具批发-阿联酋">
+      <span></span><div class="muted small">会在数据目录下自动创建项目文件夹、客户表、退订黑名单和产品画像模板。</div>
+      <span></span><div><button class="btn pri" id="nc_ok">创建并进入项目</button></div>
+    </div>`);
+  $("#nc_ok").onclick = async()=>{
+    const name = $("#nc_name").value.trim();
+    if(!name) return toast("请输入项目名称");
+    try{
+      const r = await api("/api/campaign/create", {name});
+      localStorage.setItem("tlh_camp", r.name);
+      toast("项目已创建："+r.name);
+      closeDrawer();
+      await init(r.name);
+    }catch(e){ toast("创建失败："+e.message) }
+  };
+}
 async function render(){
   closeDrawer();
-  try{ await ({overview,leads:leadsView,drafts:draftsView,log:logView,supp:suppView,profile:profileView})[TAB]() }
+  try{ await ({overview,leads:leadsView,drafts:draftsView,inbox:inboxView,log:logView,supp:suppView,profile:profileView})[TAB]() }
   catch(e){ $("#view").innerHTML = `<div class="empty err">加载失败：${esc(e.message)}</div>` }
 }
 
 // ---------- 概览 ----------
 function bars(obj, labeler){
   const entries = Object.entries(obj).sort((a,b)=>b[1]-a[1]); const max = Math.max(1,...entries.map(e=>e[1]));
-  return `<div class="bars">${entries.map(([k,v])=>`<div><span class="k" title="${esc(k)}">${labeler?labeler(k):esc(k)}</span><span class="b" style="width:${Math.round(v/max*260)}px"></span><span>${v}</span></div>`).join("")||'<span class="muted">暂无</span>'}</div>`;
+  return `<div class="bars">${entries.map(([k,v])=>`<div><span class="k" title="${esc(k)}">${labeler?labeler(k):esc(k)}</span><span class="b" style="width:${Math.round(v/max*240)}px"></span><span>${v}</span></div>`).join("")||'<span class="muted">暂无</span>'}</div>`;
 }
 async function overview(){
   const s = await api(q("/api/stats"));
@@ -155,108 +230,395 @@ async function overview(){
   $("#view").innerHTML = `
     <div class="cards">
       <div class="card"><div class="n">${s.total}</div><div class="l">客户总数</div></div>
-      <div class="card"><div class="n">${s.with_email}</div><div class="l">找到邮箱</div></div>
-      <div class="card"><div class="n">${A} / ${B}</div><div class="l">A 级 / B 级客户</div></div>
-      <div class="card"><div class="n">${s.drafts}</div><div class="l">待发草稿</div></div>
+      <div class="card"><div class="n">${s.with_email}</div><div class="l">已获邮箱</div><div class="sub">MX验证有效 ${s.verified_valid||0}</div></div>
+      <div class="card"><div class="n">${A} / ${B}</div><div class="l">A 级 / B 级优质客户</div></div>
+      <div class="card"><div class="n">${s.drafts}</div><div class="l">待发开发信草稿</div></div>
       <div class="card"><div class="n">${s.sent_total}</div><div class="l">累计已发（今日 ${s.sent_today}）</div></div>
-      <div class="card"><div class="n">${s.by_status.replied||0}</div><div class="l">已回复</div></div>
+      <div class="card"><div class="n">${s.replies_total||0}</div><div class="l">收到回信</div><div class="sub">高意向/询盘 ${s.positive_replies||0}</div></div>
     </div>
     <div class="grid2">
       <div class="panel"><h3>客户分级</h3>${bars(s.by_grade, k=>k==="-"?"未打分":k+" 级")}</div>
-      <div class="panel"><h3>跟进状态</h3>${bars(s.by_status, k=>esc(ST[k]||k))}</div>
-      <div class="panel"><h3>国家分布</h3>${bars(s.by_country, k=>k==="-"?"未知":esc(k))}</div>
+      <div class="panel"><h3>跟进阶段</h3>${bars(s.by_status, k=>esc(ST[k]||k))}</div>
+      <div class="panel"><h3>邮箱有效性验证</h3>${bars(s.by_email_check||{}, k=>esc(EC_CN[k]||k))}</div>
+      <div class="panel"><h3>国家 / 市场分布</h3>${bars(s.by_country, k=>k==="-"?"未知":esc(k))}</div>
     </div>`;
 }
 
-// ---------- 客户 ----------
+// ---------- 客户管理（列表 + 看板 + 增删导改 + 验邮箱） ----------
 async function leadsView(){
   LEADS = await api(q("/api/leads"));
   const countries = [...new Set(LEADS.map(r=>r.country).filter(Boolean))].sort();
   $("#view").innerHTML = `
     <div class="toolbar">
-      <input type="search" id="kw" placeholder="搜索公司 / 邮箱 / 官网 / 备注…">
+      <div class="segwrap">
+        <button id="m_tbl" class="${LEAD_MODE==="table"?"on":""}">📋 列表视图</button>
+        <button id="m_kan" class="${LEAD_MODE==="kanban"?"on":""}">🗂️ 跟进看板</button>
+      </div>
+      <button class="btn pri" id="btn_add">+ 新增客户</button>
+      <button class="btn" id="btn_imp">📥 导入 CSV/JSON</button>
+      <button class="btn" id="btn_ver">🛡️ 验证全部邮箱</button>
+      <button class="btn" id="exp">📤 导出 CSV</button>
+      <span style="flex:1"></span>
+      <span class="muted small" id="cnt"></span>
+    </div>
+    <div class="toolbar">
+      <input type="search" id="kw" placeholder="搜索公司 / 邮箱 / 官网 / 城市 / 备注…">
       <select id="fg"><option value="">全部分级</option>${["A","B","C","D","-"].map(g=>`<option value="${g}">${g==="-"?"未打分":g+" 级"}</option>`).join("")}</select>
       <select id="fs"><option value="">全部状态</option>${META.statuses.map(s=>`<option value="${s}">${esc(ST[s]||s)}</option>`).join("")}</select>
+      <select id="fec"><option value="">邮箱验证状态</option><option value="valid">✓ MX有效</option><option value="risky">! 风险(无MX)</option><option value="invalid">✗ 无效</option><option value="-">未验证</option></select>
+      <select id="fint"><option value="">全部回信意向</option>${Object.entries(INTENT_CN).map(([k,v])=>`<option value="${k}">${esc(v)}</option>`).join("")}</select>
       <select id="fc"><option value="">全部国家</option>${countries.map(c=>`<option>${esc(c)}</option>`).join("")}</select>
       <label class="small"><input type="checkbox" id="fe"> 只看有邮箱</label>
-      <span class="muted small" id="cnt"></span>
-      <span style="flex:1"></span>
-      <button class="btn" id="exp">导出当前筛选 CSV</button>
     </div>
-    <div class="tablewrap"><table><thead><tr>
-      ${[["grade","分级"],["score","分数"],["company","公司"],["country","国家"],["category","类型"],["emails","邮箱"],["status","状态"],["updated_at","更新时间"]].map(([k,l])=>`<th data-k="${k}">${l}${SORT.k===k?(SORT.d>0?" ▲":" ▼"):""}</th>`).join("")}
-    </tr></thead><tbody id="tb"></tbody></table></div>`;
-  ["kw","fg","fs","fc","fe"].forEach(id=>$("#"+id).addEventListener("input",drawLeads));
-  document.querySelectorAll("th[data-k]").forEach(th=>th.onclick=()=>{const k=th.dataset.k;SORT={k,d:SORT.k===k?-SORT.d:(k==="score"?-1:1)};leadsView()});
-  $("#exp").onclick=()=>{const g=$("#fg").value, s=$("#fs").value; location.href=q(`/api/export?grade=${encodeURIComponent(g==="-"?"":g)}&status=${encodeURIComponent(s)}`)};
-  drawLeads();
+    <div id="batchbox"></div>
+    <div id="leadstage"></div>`;
+  $("#m_tbl").onclick = ()=>{LEAD_MODE="table";leadsView()};
+  $("#m_kan").onclick = ()=>{LEAD_MODE="kanban";leadsView()};
+  $("#btn_add").onclick = openAddLeadDrawer;
+  $("#btn_imp").onclick = openImportDrawer;
+  $("#btn_ver").onclick = async()=>{
+    const b=$("#btn_ver"); b.disabled=true; b.textContent="正在校验域名 MX…";
+    try{
+      const res = await api(q("/api/verify"), {});
+      toast(`验证完成：有效 ${res.valid}，风险 ${res.risky}，无效 ${res.invalid}`);
+      leadsView();
+    }catch(e){ toast("验证失败："+e.message); b.disabled=false; b.textContent="🛡️ 验证全部邮箱" }
+  };
+  $("#exp").onclick=()=>{const g=$("#fg").value, s=$("#fs").value, ec=$("#fec").value; location.href=q(`/api/export?grade=${encodeURIComponent(g==="-"?"":g)}&status=${encodeURIComponent(s)}&email_check=${encodeURIComponent(ec==="-"?"":ec)}`)};
+  ["kw","fg","fs","fec","fint","fc","fe"].forEach(id=>$("#"+id).addEventListener("input",drawLeadsStage));
+  drawLeadsStage();
 }
 function filtered(){
-  const kw=$("#kw").value.trim().toLowerCase(), g=$("#fg").value, s=$("#fs").value, c=$("#fc").value, e=$("#fe").checked;
-  let rows = LEADS.filter(r=>(!kw||[r.company,r.emails,r.website,r.notes,r.city,r.description].join(" ").toLowerCase().includes(kw))
-    &&(!g||(g==="-"?!r.grade:r.grade===g))&&(!s||r.status===s)&&(!c||r.country===c)&&(!e||r.emails));
+  const kw=$("#kw").value.trim().toLowerCase(), g=$("#fg").value, s=$("#fs").value, ec=$("#fec").value, it=$("#fint").value, c=$("#fc").value, e=$("#fe").checked;
+  let rows = LEADS.filter(r=>(!kw||[r.company,r.emails,r.website,r.notes,r.city,r.description,r.reply_summary].join(" ").toLowerCase().includes(kw))
+    &&(!g||(g==="-"?!r.grade:r.grade===g))&&(!s||r.status===s)&&(!ec||(ec==="-"?!r.email_check:r.email_check===ec))
+    &&(!it||r.reply_intent===it)&&(!c||r.country===c)&&(!e||r.emails));
   const k=SORT.k, d=SORT.d;
   rows.sort((a,b)=>{let x=a[k]||"",y=b[k]||""; if(k==="score"){x=parseFloat(x)||-1;y=parseFloat(y)||-1} return x>y?d:x<y?-d:0});
   return rows;
 }
-function drawLeads(){
+function drawBatchBar(){
+  const box = $("#batchbox");
+  if(!SELECTED.size || LEAD_MODE!=="table"){ box.innerHTML=""; return; }
+  box.innerHTML = `<div class="batchbar">
+    <b>已选 ${SELECTED.size} 家客户</b>
+    <select id="b_st"><option value="">批量改状态…</option>${META.statuses.map(s=>`<option value="${s}">${esc(ST[s]||s)}</option>`).join("")}</select>
+    <select id="b_gr"><option value="">批量改分级…</option>${["A","B","C","D"].map(g=>`<option value="${g}">${g} 级</option>`).join("")}</select>
+    <button class="btn" id="b_ver">🛡️ 验证所选邮箱</button>
+    <button class="btn danger" id="b_del">🗑️ 批量删除</button>
+    <button class="btn" id="b_clr">取消选择</button>
+  </div>`;
+  $("#b_st").onchange = async e=>{ if(!e.target.value) return; await runBatch("update",{status:e.target.value}) };
+  $("#b_gr").onchange = async e=>{ if(!e.target.value) return; await runBatch("update",{grade:e.target.value}) };
+  $("#b_ver").onclick = async()=>{
+    toast("正在验证所选客户邮箱…");
+    const res = await api(q("/api/verify"), {ids:[...SELECTED]});
+    toast(`验证完成：有效 ${res.valid}，风险 ${res.risky}，无效 ${res.invalid}`);
+    leadsView();
+  };
+  $("#b_del").onclick = async()=>{
+    if(!confirm(`确定删除选中的 ${SELECTED.size} 家客户？此操作不可撤销。`)) return;
+    await runBatch("delete");
+  };
+  $("#b_clr").onclick = ()=>{ SELECTED.clear(); drawLeadsStage() };
+}
+async function runBatch(action, changes){
+  try{
+    const r = await api(q("/api/lead/batch"), {ids:[...SELECTED], action, changes});
+    SELECTED.clear(); toast(`已处理 ${r.affected} 家客户`); leadsView();
+  }catch(e){ toast(e.message) }
+}
+function drawLeadsStage(){
   const rows = filtered();
-  $("#cnt").textContent = `共 ${rows.length} / ${LEADS.length} 条`;
+  $("#cnt").textContent = `显示 ${rows.length} / 共 ${LEADS.length} 家客户`;
+  drawBatchBar();
+  if(LEAD_MODE==="kanban") return drawKanban(rows);
+  $("#leadstage").innerHTML = `<div class="tablewrap"><table><thead><tr>
+    <th style="width:32px"><input type="checkbox" id="chk_all"></th>
+    ${[["grade","分级"],["score","分数"],["company","公司 / 官网"],["country","国家"],["category","类型"],["emails","邮箱与验证"],["status","跟进状态 / 意向"],["updated_at","更新时间"]].map(([k,l])=>`<th data-k="${k}">${l}${SORT.k===k?(SORT.d>0?" ▲":" ▼"):""}</th>`).join("")}
+  </tr></thead><tbody id="tb"></tbody></table></div>`;
   $("#tb").innerHTML = rows.map(r=>`<tr data-id="${esc(r.id)}">
+    <td class="chkcell"><input type="checkbox" class="rchk" data-id="${esc(r.id)}" ${SELECTED.has(r.id)?"checked":""}></td>
     <td>${grade(r.grade)}</td><td>${esc(r.score)||'<span class="muted">-</span>'}</td>
     <td><b>${esc(r.company)}</b><div class="muted small">${esc(r.website)}</div></td>
     <td>${esc(r.country)}<div class="muted small">${esc(r.city)}</div></td><td class="small">${esc(r.category)}</td>
-    <td class="small">${esc(r.emails).split(";").join("<br>")||'<span class="muted">-</span>'}</td>
-    <td>${stTag(r.status)}</td><td class="small muted">${esc(r.updated_at)}</td></tr>`).join("") || `<tr><td colspan="8" class="empty">没有符合条件的客户</td></tr>`;
-  document.querySelectorAll("#tb tr[data-id]").forEach(tr=>tr.onclick=()=>openLead(tr.dataset.id));
+    <td class="small">${r.emails ? `<div>${ecBadge(r.email_check)}</div>` + esc(r.emails).split(";").slice(0,3).join("<br>") : '<span class="muted">-</span>'}</td>
+    <td>${stTag(r.status)}<div style="margin-top:3px">${intentBadge(r.reply_intent)}</div></td>
+    <td class="small muted">${esc(r.updated_at)}</td></tr>`).join("") || `<tr><td colspan="9" class="empty">没有符合筛选条件的客户</td></tr>`;
+  document.querySelectorAll("th[data-k]").forEach(th=>th.onclick=()=>{const k=th.dataset.k;SORT={k,d:SORT.k===k?-SORT.d:(k==="score"?-1:1)};drawLeadsStage()});
+  $("#chk_all").checked = rows.length>0 && rows.every(r=>SELECTED.has(r.id));
+  $("#chk_all").onchange = e=>{ rows.forEach(r=>e.target.checked?SELECTED.add(r.id):SELECTED.delete(r.id)); drawLeadsStage() };
+  document.querySelectorAll(".rchk").forEach(cb=>{
+    cb.onclick = e=>e.stopPropagation();
+    cb.onchange = e=>{ e.target.checked?SELECTED.add(cb.dataset.id):SELECTED.delete(cb.dataset.id); drawBatchBar() };
+  });
+  document.querySelectorAll("#tb tr[data-id]").forEach(tr=>tr.onclick=e=>{ if(e.target.tagName==="INPUT") return; openLead(tr.dataset.id) });
 }
+function drawKanban(rows){
+  const other = rows.filter(r=>!KANBAN_COLS.includes(r.status));
+  const cols = [...KANBAN_COLS.map(st=>({key:st, title:ST[st]||st, list:rows.filter(r=>r.status===st)}))];
+  if(other.length) cols.push({key:"_other", title:"退信 / 退订 / 不合适", list:other});
+  $("#leadstage").innerHTML = `<div class="kanban">${cols.map((col,ci)=>`
+    <div class="kcol">
+      <div class="khd"><span>${esc(col.title)}</span><span class="tag">${col.list.length}</span></div>
+      <div class="klist">${col.list.map(r=>{
+        const idx = KANBAN_COLS.indexOf(r.status);
+        const prev = idx>0 ? KANBAN_COLS[idx-1] : "";
+        const next = idx>=0 && idx<KANBAN_COLS.length-1 ? KANBAN_COLS[idx+1] : "";
+        return `<div class="kcard" data-id="${esc(r.id)}">
+          <div class="ktop">${grade(r.grade)}<span class="ktitle" title="${esc(r.company)}">${esc(r.company||r.id)}</span>${r.score?`<span class="small muted">${esc(r.score)}分</span>`:""}</div>
+          <div class="small muted">${esc(r.country)}${r.city?" · "+esc(r.city):""}${r.category?" · "+esc(r.category):""}</div>
+          <div style="margin-top:5px;display:flex;flex-wrap:wrap;gap:4px">${ecBadge(r.email_check)}${intentBadge(r.reply_intent)}${col.key==="_other"?stTag(r.status):""}</div>
+          ${r.emails?`<div class="small muted" style="margin-top:4px;overflow:hidden;text-overflow:ellipsis">${esc(r.emails.split(";")[0])}</div>`:""}
+          <div class="kmoves">
+            ${prev?`<button data-mv="${esc(prev)}" data-id="${esc(r.id)}" title="移回 ${esc(ST[prev])}">← ${esc(ST[prev])}</button>`:""}
+            ${next?`<button data-mv="${esc(next)}" data-id="${esc(r.id)}" title="推进到 ${esc(ST[next])}">${esc(ST[next])} →</button>`:""}
+          </div>
+        </div>`;
+      }).join("")||'<div class="muted small" style="padding:12px;text-align:center">暂无</div>'}</div>
+    </div>`).join("")}</div>`;
+  document.querySelectorAll(".kcard[data-id]").forEach(el=>el.onclick=()=>openLead(el.dataset.id));
+  document.querySelectorAll("button[data-mv]").forEach(btn=>btn.onclick=async e=>{
+    e.stopPropagation();
+    const lid=btn.dataset.id, st=btn.dataset.mv;
+    try{
+      const nr = await api(q("/api/lead"), {id:lid, changes:{status:st}});
+      const row = LEADS.find(x=>x.id===lid); if(row) Object.assign(row, nr);
+      toast(`已移至“${ST[st]}”`); drawLeadsStage();
+    }catch(err){ toast(err.message) }
+  });
+}
+
+function openAddLeadDrawer(){
+  openDrawer("新增海外客户", `
+    <div class="edit2">
+      <b>公司名称 *</b><input id="a_company" placeholder="如 ACME Lighting GmbH">
+      <b>官网网址</b><input id="a_website" placeholder="https://acme.de">
+      <b>国家</b><input id="a_country" placeholder="Germany">
+      <b>城市</b><input id="a_city" placeholder="Munich">
+      <b>买家类型</b><input id="a_category" placeholder="importer / wholesaler">
+      <b>分级</b><select id="a_grade"><option value="">未打分</option><option>A</option><option>B</option><option>C</option><option>D</option></select>
+      <b>邮箱</b><input id="a_emails" placeholder="多个用 ; 分隔">
+      <b>电话</b><input id="a_phones" placeholder="+49 ...">
+      <b>联系人</b><input id="a_contact_name" placeholder="Mr. Max Weber">
+      <b>职位</b><input id="a_contact_role" placeholder="Purchasing Manager">
+    </div>
+    <div class="edit">
+      <b>备注</b><textarea id="a_notes" rows="3" placeholder="展会名片 / 客户需求备注…"></textarea>
+      <span></span><div><button class="btn pri" id="a_save">保存客户</button></div>
+    </div>`);
+  $("#a_save").onclick = async()=>{
+    const payload = {};
+    ["company","website","country","city","category","grade","emails","phones","contact_name","contact_role","notes"].forEach(k=>{const v=$("#a_"+k).value.trim(); if(v) payload[k]=v});
+    try{
+      const r = await api(q("/api/lead/add"), payload);
+      toast(r.result==="added"?"已新增客户":"已合并到同域名现有客户");
+      closeDrawer(); leadsView();
+    }catch(e){ toast(e.message) }
+  };
+}
+function openImportDrawer(){
+  openDrawer("批量导入客户（CSV / JSON）", `
+    <p class="muted small">支持选择本地 <code>.csv</code> / <code>.json</code> 文件，或直接粘贴表格文本（首行为列名，如 <code>company,website,country,emails,phones</code>），系统会自动按官网域名去重合并。</p>
+    <div class="toolbar">
+      <input type="file" id="imp_file" accept=".csv,.json,.jsonl,.txt">
+      <input id="imp_country" placeholder="默认国家（可选，如 Germany）">
+    </div>
+    <textarea id="imp_text" class="draft" style="height:40vh" placeholder="company,website,country,emails&#10;ACME GmbH,https://acme.de,Germany,info@acme.de"></textarea>
+    <div class="toolbar" style="margin-top:10px"><button class="btn pri" id="imp_go">开始导入并自动去重</button></div>`);
+  $("#imp_file").onchange = async e=>{
+    const f = e.target.files[0]; if(!f) return;
+    $("#imp_text").value = await f.text();
+  };
+  $("#imp_go").onclick = async()=>{
+    const content = $("#imp_text").value.trim();
+    const fmt = content.startsWith("[") || content.startsWith("{") ? "json" : "csv";
+    try{
+      const st = await api(q("/api/lead/import"), {content, format:fmt, country:$("#imp_country").value.trim()});
+      toast(`导入成功：新增 ${st.added}，合并 ${st.merged}，重复跳过 ${st.unchanged}`);
+      closeDrawer(); leadsView();
+    }catch(e){ toast(e.message) }
+  };
+}
+
 async function openLead(id){
   const r = LEADS.find(x=>x.id===id); if(!r) return;
-  const show = ["website","country","city","address","category","description","emails","phones","whatsapp","contact_name","contact_role","contact_page","linkedin","facebook","instagram","twitter","youtube","tiktok","rating","reviews","source","source_url","verified","created_at","updated_at"];
+  const show = ["website","contact_page","linkedin","facebook","instagram","twitter","youtube","tiktok","rating","reviews","source","source_url","verified","email_check_detail","reply_summary","created_at","updated_at"];
   const urlish = new Set(["website","contact_page","linkedin","facebook","instagram","twitter","youtube","tiktok","source_url"]);
   openDrawer(r.company||r.id, `
     <div class="kv">${show.filter(k=>r[k]).map(k=>`<b>${FIELD_CN[k]||k}</b><div>${urlish.has(k)?link(r[k]):k==="source"?esc(SRC[r[k]]||r[k]):k==="verified"?esc(VER[r[k]]||r[k]):esc(r[k]).split(";").join("<br>")}</div>`).join("")}</div>
-    <h3>评估与跟进</h3>
+    <h3>基本资料与联系方式</h3>
+    <div class="edit2">
+      <b>公司名称</b><input id="e_company" value="${esc(r.company)}">
+      <b>官网</b><input id="e_website" value="${esc(r.website)}">
+      <b>国家</b><input id="e_country" value="${esc(r.country)}">
+      <b>城市</b><input id="e_city" value="${esc(r.city)}">
+      <b>类型</b><input id="e_category" value="${esc(r.category)}">
+      <b>电话</b><input id="e_phones" value="${esc(r.phones)}">
+      <b>联系人</b><input id="e_contact_name" value="${esc(r.contact_name)}">
+      <b>职位</b><input id="e_contact_role" value="${esc(r.contact_role)}">
+    </div>
     <div class="edit">
+      <b>邮箱</b><input id="e_emails" value="${esc(r.emails)}" placeholder="多个用 ; 分隔">
+    </div>
+    <h3>评估与跟进</h3>
+    <div class="edit2">
       <b>分级</b><select id="e_grade">${["","A","B","C","D"].map(g=>`<option value="${g}" ${r.grade===g?"selected":""}>${g||"未打分"}</option>`).join("")}</select>
       <b>分数</b><input id="e_score" type="number" min="0" max="100" value="${esc(r.score)}">
       <b>状态</b><select id="e_status">${META.statuses.map(s=>`<option value="${s}" ${r.status===s?"selected":""}>${esc(ST[s]||s)}</option>`).join("")}</select>
+      <b>回信意向</b><select id="e_reply_intent"><option value="">无</option>${Object.entries(INTENT_CN).map(([k,v])=>`<option value="${k}" ${r.reply_intent===k?"selected":""}>${esc(v)}</option>`).join("")}</select>
+    </div>
+    <div class="edit">
       <b>打分依据</b><textarea id="e_score_reason" rows="2">${esc(r.score_reason)}</textarea>
       <b>开信切入点</b><textarea id="e_hook" rows="2">${esc(r.hook)}</textarea>
-      <b>联系人</b><input id="e_contact_name" value="${esc(r.contact_name)}">
       <b>备注</b><textarea id="e_notes" rows="3">${esc(r.notes)}</textarea>
-      <span></span><div><button class="btn pri" id="save">保存</button></div>
+      <span></span><div style="display:flex;gap:8px"><button class="btn pri" id="save">💾 保存修改</button></div>
     </div>
-    <h3>官网文字快照 <span class="muted small">（AI 打分依据）</span></h3><pre id="snap">加载中…</pre>`);
+    <h3>官网文字快照 <span class="muted small">（AI 打分依据）</span></h3><pre id="snap">加载中…</pre>`,
+    `<button class="btn" id="act_ver">🛡️ 验证邮箱</button><button class="btn pri" id="act_draft">✉️ 写开发信</button><button class="btn danger" id="act_del">删除</button>`);
+  $("#act_ver").onclick = async()=>{
+    toast("正在验证该客户邮箱…");
+    await api(q("/api/verify"), {ids:[r.id]});
+    LEADS = await api(q("/api/leads")); drawLeadsStage(); openLead(r.id); toast("邮箱验证已更新");
+  };
+  $("#act_draft").onclick = async()=>{
+    const firstEmail = (r.emails||"").split(";")[0] || "";
+    try{
+      const res = await api(q("/api/draft/create"), {
+        lead_id:r.id, to:firstEmail, subject:`Inquiry for ${r.company||r.id}`,
+        body:`Hi ${r.contact_name||(r.company+" team")},\n\n${r.hook?("I noticed: "+r.hook+"\n\n"):""}Would a price list or sample catalog be useful for your team?\n\nBest regards,\n`
+      });
+      toast("已创建草稿："+res.name);
+      TAB="drafts"; document.querySelectorAll("#tabs button").forEach(x=>x.classList.toggle("on",x.dataset.t==="drafts"));
+      await draftsView(); openDraft(res.name);
+    }catch(e){ toast(e.message) }
+  };
+  $("#act_del").onclick = async()=>{
+    if(!confirm(`确定删除客户“${r.company||r.id}”？`)) return;
+    await api(q("/api/lead/batch"), {ids:[r.id], action:"delete"});
+    toast("客户已删除"); closeDrawer(); leadsView();
+  };
   $("#save").onclick = async () => {
-    const changes = {}; ["grade","score","status","score_reason","hook","contact_name","notes"].forEach(k=>{const v=$("#e_"+k).value; if(v!==(r[k]||"")) changes[k]=v});
+    const editKeys = ["company","website","country","city","category","phones","contact_name","contact_role","emails","grade","score","status","reply_intent","score_reason","hook","notes"];
+    const changes = {}; editKeys.forEach(k=>{const v=$("#e_"+k).value; if(v!==(r[k]||"")) changes[k]=v});
     if(!Object.keys(changes).length) return toast("没有修改");
-    try{ const nr = await api(q("/api/lead"), {id:r.id, changes}); Object.assign(r, nr); drawLeads(); toast("已保存") } catch(e){ toast("保存失败："+e.message) }
+    try{ const nr = await api(q("/api/lead"), {id:r.id, changes}); Object.assign(r, nr); drawLeadsStage(); toast("已保存") } catch(e){ toast("保存失败："+e.message) }
   };
   try{ const p = await api(q(`/api/page?id=${encodeURIComponent(id)}`)); $("#snap").textContent = p.text || "（还没有快照，先运行 enrich.py 补全联系方式）" } catch(e){ $("#snap").textContent = e.message }
 }
 
-// ---------- 草稿 ----------
+// ---------- 开发信草稿 ----------
 async function draftsView(){
   const ds = await api(q("/api/drafts"));
   const ok = ds.filter(d=>!d.errors.length).length;
   $("#view").innerHTML = `
-    <div class="note">面板里只能<b>查看和修改</b>草稿，不能发信。发信请让 AI 运行 <code>send.py</code>：先演练，你确认后再发送。</div>
-    <div class="toolbar"><span>共 ${ds.length} 封草稿，<span class="ok">${ok} 封可发送</span>，<span class="err">${ds.length-ok} 封有错误</span></span></div>
+    <div class="note">面板里只能<b>新建、查看和修改</b>草稿，不能直接群发。发信请让 AI 运行 <code>send.py</code>：先演练，你确认后再发送。</div>
+    <div class="toolbar">
+      <button class="btn pri" id="new_draft">+ 新建开发信草稿</button>
+      <span>共 ${ds.length} 封草稿，<span class="ok">${ok} 封可发送</span>，<span class="err">${ds.length-ok} 封有错误</span></span>
+    </div>
     <div class="tablewrap"><table><thead><tr><th>文件</th><th>收件人</th><th>主题</th><th>词数</th><th>检查结果</th></tr></thead><tbody>
     ${ds.map(d=>`<tr data-n="${esc(d.name)}"><td class="small">${esc(d.name)}${d.followup!=="0"&&d.followup?` <span class="tag">跟进 ${esc(d.followup)}</span>`:""}</td><td>${esc(d.to)}</td><td>${esc(d.subject)}</td><td>${d.words}</td>
       <td class="small">${d.errors.map(e=>`<div class="err">✗ ${esc(cn(e))}</div>`).join("")}${d.warnings.map(w=>`<div class="warn">! ${esc(cn(w))}</div>`).join("")}${!d.errors.length&&!d.warnings.length?'<span class="ok">✓ 通过</span>':""}</td></tr>`).join("")
-      || '<tr><td colspan="5" class="empty">还没有草稿。让 AI “给 A 级客户写开发信”。</td></tr>'}
+      || '<tr><td colspan="5" class="empty">还没有草稿。可在“客户管理”点开客户新建，或让 AI “给 A 级客户写开发信”。</td></tr>'}
     </tbody></table></div>`;
+  $("#new_draft").onclick = async()=>{
+    const res = await api(q("/api/draft/create"), {to:"", subject:"", body:"Hi team,\n\n\n\nBest regards,\n"});
+    await draftsView(); openDraft(res.name);
+  };
   document.querySelectorAll("tr[data-n]").forEach(tr=>tr.onclick=()=>openDraft(tr.dataset.n));
 }
 async function openDraft(name){
   const d = await api(q(`/api/draft?name=${encodeURIComponent(name)}`));
-  openDrawer(name, `<p class="muted small">格式：开头 --- 之间写 to / subject / lead_id，下面是正文。每段写成一行。</p>
+  openDrawer(name, `<p class="muted small">格式：开头 --- 之间写 to / subject / lead_id / followup，下面是正文。<b>每段请写成一行</b>。</p>
     <textarea class="draft" id="dtext">${esc(d.content)}</textarea>
-    <div class="toolbar" style="margin-top:10px"><button class="btn pri" id="dsave">保存并重新检查</button><span style="flex:1"></span><button class="btn danger" id="ddel">删除草稿</button></div>`);
+    <div class="toolbar" style="margin-top:10px"><button class="btn pri" id="dsave">💾 保存并重新检查</button><span style="flex:1"></span><button class="btn danger" id="ddel">删除草稿</button></div>`);
   $("#dsave").onclick = async()=>{ try{ await api(q("/api/draft"),{name,content:$("#dtext").value}); toast("已保存"); draftsView(); closeDrawer() }catch(e){ toast("保存失败："+e.message) } };
   $("#ddel").onclick = async()=>{ if(!confirm("确定删除这封草稿？（会移到 drafts/deleted/，可恢复）")) return; try{ await api(q("/api/draft/delete"),{name}); toast("已删除"); closeDrawer(); draftsView() }catch(e){ toast(e.message) } };
+}
+
+// ---------- 收件箱与回信意向 ----------
+async function inboxView(){
+  const list = await api(q("/api/replies"));
+  const counts = {}; list.forEach(r=>{counts[r.intent]=(counts[r.intent]||0)+1});
+  $("#view").innerHTML = `
+    <div class="toolbar">
+      <button class="btn pri" id="imap_sync">🔄 从邮箱同步回信 (IMAP)</button>
+      <label class="btn" style="margin:0">📥 导入 .eml 邮件<input type="file" id="eml_in" accept=".eml" multiple style="display:none"></label>
+      <select id="f_rep_int"><option value="">全部意向（${list.length}）</option>${Object.entries(INTENT_CN).map(([k,v])=>`<option value="${k}">${esc(v)}（${counts[k]||0}）</option>`).join("")}</select>
+      <span class="muted small">自动剥离引用原文，识别高意向询盘、转交采购、自动回复、退订与退信（退信/退订自动拉黑）。</span>
+    </div>
+    <div class="tablewrap"><table><thead><tr><th>收信时间</th><th>客户 / 发件人</th><th>主题与回信摘录</th><th>识别意向</th><th>意向摘要 / 新联系人</th></tr></thead><tbody id="rtb"></tbody></table></div>`;
+  const draw = ()=>{
+    const f = $("#f_rep_int").value;
+    const rows = list.filter(r=>!f || r.intent===f);
+    $("#rtb").innerHTML = rows.map(r=>`<tr data-rid="${esc(r.reply_id)}">
+      <td class="small muted">${esc(r.received_at)}</td>
+      <td><b>${esc(r.company||r.lead_id)}</b><div class="small muted">${esc(r.from_name)} &lt;${esc(r.from_email)}&gt;</div></td>
+      <td><b>${esc(r.subject)}</b><div class="small muted">${esc(r.snippet)}</div></td>
+      <td>${intentBadge(r.intent)}</td>
+      <td class="small">${esc(r.summary)}${r.extracted_contacts?`<div class="ok">新联系人：${esc(r.extracted_contacts)}</div>`:""}</td>
+    </tr>`).join("") || `<tr><td colspan="5" class="empty">暂无匹配客户的回信记录。<br><span class="small">配置好 smtp.json 后点击“从邮箱同步回信”，或导入 .eml 邮件文件进行意向识别。</span></td></tr>`;
+    document.querySelectorAll("tr[data-rid]").forEach(tr=>tr.onclick=()=>openReply(tr.dataset.rid));
+  };
+  $("#f_rep_int").onchange = draw;
+  $("#imap_sync").onclick = async()=>{
+    const b=$("#imap_sync"); b.disabled=true; b.textContent="正在连接 IMAP 同步…";
+    try{
+      const st = await api(q("/api/inbox/fetch"), {days:30, max:150});
+      toast(`同步完成：扫描 ${st.scanned} 封，新匹配客户回信 ${st.matched} 封`);
+      inboxView();
+    }catch(e){ toast(e.message); b.disabled=false; b.textContent="🔄 从邮箱同步回信 (IMAP)" }
+  };
+  $("#eml_in").onchange = async e=>{
+    const files = [...e.target.files]; if(!files.length) return;
+    const payload = await Promise.all(files.map(async f=>{
+      const buf = new Uint8Array(await f.arrayBuffer());
+      let bin = ""; for(let i=0;i<buf.length;i++) bin += String.fromCharCode(buf[i]);
+      return {name:f.name, b64:btoa(bin)};
+    }));
+    try{
+      const st = await api(q("/api/inbox/import"), {files:payload});
+      toast(`导入完成：新匹配 ${st.matched} 封回信`);
+      inboxView();
+    }catch(err){ toast(err.message) }
+  };
+  draw();
+}
+async function openReply(rid){
+  const d = await api(q(`/api/reply?id=${encodeURIComponent(rid)}`));
+  openDrawer(`${d.company||d.lead_id} · 客户回信`, `
+    <div class="kv">
+      <b>发件人</b><div>${esc(d.from_name)} &lt;${esc(d.from_email)}&gt;</div>
+      <b>收信时间</b><div>${esc(d.received_at)}</div>
+      <b>主题</b><div>${esc(d.subject)}</div>
+      ${d.extracted_contacts?`<b>提取新联系人</b><div class="ok">${esc(d.extracted_contacts)}（已自动加入该客户邮箱）</div>`:""}
+    </div>
+    <h3>客户真实回信内容 <span class="muted small">（已剥离我方历史引用）</span></h3>
+    <pre>${esc(d.clean_body||d.body)}</pre>
+    <h3>意向判定与跟进状态更新</h3>
+    <div class="edit">
+      <b>意向分类</b><select id="ri_int">${Object.entries(INTENT_CN).map(([k,v])=>`<option value="${k}" ${d.intent===k?"selected":""}>${esc(v)}</option>`).join("")}</select>
+      <b>意向摘要</b><input id="ri_sum" value="${esc(d.summary)}">
+      <b>同步改客户状态</b><select id="ri_st"><option value="">保持当前状态</option>${["replied","meeting","won","unsubscribed","bounced","skip"].map(s=>`<option value="${s}">${esc(ST[s])}</option>`).join("")}</select>
+      <span></span><div style="display:flex;gap:8px">
+        <button class="btn pri" id="ri_save">💾 保存意向判定</button>
+        <button class="btn" id="ri_reply">✉️ 创建跟进回复草稿</button>
+      </div>
+    </div>`);
+  $("#ri_save").onclick = async()=>{
+    try{
+      await api(q("/api/reply/intent"), {reply_id:rid, intent:$("#ri_int").value, summary:$("#ri_sum").value, status:$("#ri_st").value});
+      toast("意向与客户状态已更新"); closeDrawer(); inboxView();
+    }catch(e){ toast(e.message) }
+  };
+  $("#ri_reply").onclick = async()=>{
+    const to = (d.extracted_contacts||"").split(";")[0] || d.from_email;
+    const subj = /^re:/i.test(d.subject||"") ? d.subject : "Re: "+(d.subject||"Inquiry");
+    const res = await api(q("/api/draft/create"), {lead_id:d.lead_id, to, subject:subj, followup:1, body:`Hi ${d.from_name||"there"},\n\nThank you for your reply. \n\nBest regards,\n`});
+    TAB="drafts"; document.querySelectorAll("#tabs button").forEach(x=>x.classList.toggle("on",x.dataset.t==="drafts"));
+    await draftsView(); openDraft(res.name);
+  };
 }
 
 // ---------- 发送记录 ----------
@@ -280,14 +642,24 @@ async function suppView(){
   document.querySelectorAll("button[data-i]").forEach(b=>b.onclick=async()=>{ if(!confirm("确定移除？移除后可能再次给对方发信。")) return; await api(q("/api/unsuppress"),{item:b.dataset.i}); suppView() });
 }
 
-// ---------- 项目画像 ----------
+// ---------- 项目画像（可在线编辑保存） ----------
 async function profileView(){
   const p = await api(q("/api/profile"));
-  $("#view").innerHTML = `<div class="panel"><h3>项目画像 profile.md</h3><p class="muted small">开发信只能使用这里写过的卖点。修改请编辑项目文件夹里的 profile.md，或让 AI 帮你更新。</p><pre style="max-height:none">${esc(p.text)||"（空）"}</pre></div>`;
+  $("#view").innerHTML = `<div class="panel">
+    <div class="toolbar"><h3 style="margin:0;flex:1">项目画像 profile.md</h3><button class="btn pri" id="psave">💾 保存项目画像</button></div>
+    <p class="muted small">填写你的产品规格、认证、起订量、目标市场与发件人信息。AI 写开发信时严格只使用这里写过的真实卖点。</p>
+    <textarea class="draft" id="ptext" style="height:62vh">${esc(p.text)}</textarea>
+  </div>`;
+  $("#psave").onclick = async()=>{ try{ await api(q("/api/profile"), {text:$("#ptext").value}); toast("项目画像已保存") }catch(e){ toast(e.message) } };
 }
 
 // ---------- drawer ----------
-function openDrawer(title, html){ $("#dtitle").textContent = title; $("#dbody").innerHTML = html; $("#drawer").classList.add("open") }
+function openDrawer(title, html, actionsHtml=""){
+  $("#dtitle").textContent = title;
+  $("#dacts").innerHTML = actionsHtml;
+  $("#dbody").innerHTML = html;
+  $("#drawer").classList.add("open");
+}
 function closeDrawer(){ $("#drawer").classList.remove("open") }
 $("#dclose").onclick = closeDrawer;
 document.addEventListener("keydown", e=>{ if(e.key==="Escape") closeDrawer() });

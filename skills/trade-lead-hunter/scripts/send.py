@@ -30,11 +30,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import Campaign, int_range, is_suppressed, now, today  # noqa: E402
+from verify_emails import check_syntax_and_policy  # noqa: E402
 
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,24}$")
 BLOCKED_LOCAL = ("noreply", "no-reply", "donotreply", "privacy", "datenschutz", "abuse", "postmaster",
                  "jobs", "career", "careers", "bewerbung", "gdpr", "dpo")
-SPAMMY = re.compile(r"\b(free|guarantee|100%|act now|best price|cheapest|risk[- ]free|click here|winner)\b|!!|\$\$", re.I)
+SPAMMY = re.compile(
+    r"(?<!-)\bfree\b(?!-)|\b(guarantee|100%|act now|best price|cheapest|risk[- ]free|click here|winner)\b|!!|\$\$",
+    re.I,
+)
 LOG_FIELDS = ["sent_at", "date", "lead_id", "to", "subject", "followup", "message_id", "draft"]
 DEFAULTS = {"port": 465, "ssl": True, "daily_cap": 30, "min_delay": 45, "max_delay": 120,
             "optout_text": "If this isn't relevant, just reply \"no thanks\" and I won't email you again.",
@@ -124,7 +128,19 @@ def append_log(c: Campaign, row: dict) -> None:
         w.writerow(row)
 
 
-def validate(path: Path, meta: dict, body: str, leads: dict, log: list[dict], suppressed: set) -> tuple[list, list]:
+def load_verified_map(c: Campaign) -> dict:
+    if not c.email_verify_json.exists():
+        return {}
+    try:
+        return json.loads(c.email_verify_json.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def validate(
+    path: Path, meta: dict, body: str, leads: dict, log: list[dict], suppressed: set,
+    verified_map: dict | None = None,
+) -> tuple[list, list]:
     errors, warnings = [], []
     to = meta.get("to", "")
     if not to:
@@ -133,8 +149,18 @@ def validate(path: Path, meta: dict, body: str, leads: dict, log: list[dict], su
         errors.append(f"invalid single address in 'to': {to}")
     else:
         local = to.split("@")[0].lower()
-        if any(local.startswith(b) for b in BLOCKED_LOCAL):
+        pol = check_syntax_and_policy(to)
+        if any(local.startswith(b) for b in BLOCKED_LOCAL) or pol["reason"] == "blocked_role":
             errors.append(f"address type should not be cold-emailed: {to}")
+        elif pol["status"] == "invalid":
+            sug = f" (did you mean {pol['suggestion']}?)" if pol.get("suggestion") else ""
+            errors.append(f"email verification failed ({pol['reason']}): {to}{sug}")
+        elif verified_map and to.lower() in verified_map:
+            vr = verified_map[to.lower()]
+            if vr.get("status") == "invalid":
+                errors.append(f"email domain cannot receive mail ({vr.get('reason', 'invalid')}): {to}")
+            elif vr.get("status") == "risky":
+                warnings.append(f"email domain has no MX record ({vr.get('reason', 'risky')}); bounce risk")
         if is_suppressed(to, suppressed):
             errors.append(f"suppressed: {to}")
     if not meta.get("subject"):
@@ -230,6 +256,7 @@ def main():
     leads = {r["id"]: r for r in leads_rows}
     log = read_log(c)
     suppressed = c.suppressed()
+    verified_map = load_verified_map(c)
     drafts = sorted(p for p in c.drafts.glob("*.md"))
     if a.only:
         drafts = [p for p in drafts if p.stem in a.only or p.name in a.only]
@@ -241,7 +268,7 @@ def main():
     seen_to: set[str] = set()
     for p in drafts:
         meta, body = parse_draft(p)
-        errs, warns = validate(p, meta, body, leads, log, suppressed)
+        errs, warns = validate(p, meta, body, leads, log, suppressed, verified_map)
         to_key = meta.get("to", "").lower()
         if to_key and to_key in seen_to:
             errs.append(f"another draft in this batch is already addressed to {meta['to']}")

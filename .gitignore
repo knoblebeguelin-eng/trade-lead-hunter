@@ -1,10 +1,13 @@
 # campaign data (contains contacts & credentials) — never commit
 trade-leads/
 smtp.json
+imap.json
 *.env
 .env
 maps_results.csv
 sent_log.csv
+dist/
+output/
 
 # python
 __pycache__/

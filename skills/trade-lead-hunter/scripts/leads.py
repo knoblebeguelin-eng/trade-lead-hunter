@@ -10,6 +10,7 @@ Commands:
   show     <campaign> <id>
   stats    <campaign>
   export   <campaign> --out file.csv [--grade A,B] [--status ..]
+  delete   <campaign> <id> [<id>...]
   suppress <campaign> <email-or-@domain> [...]
 """
 from __future__ import annotations
@@ -22,7 +23,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import FIELDS, SKILL_DIR, STATUSES, Campaign, int_range, now, upsert  # noqa: E402
+from _common import (EMAIL_CHECKS, FIELDS, REPLY_INTENTS, SKILL_DIR, STATUSES,  # noqa: E402
+                     Campaign, int_range, now, upsert)
 
 LEAD_ARGS = [f for f in FIELDS if f not in ("id", "domain", "created_at", "updated_at")]
 
@@ -121,6 +123,10 @@ def cmd_update(a):
             sys.exit(f"Unknown/readonly field: {k}. Fields: {', '.join(FIELDS)}")
         if k == "status" and v not in STATUSES:
             sys.exit(f"Bad status {v}. Allowed: {', '.join(STATUSES)}")
+        if k == "email_check" and v not in EMAIL_CHECKS:
+            sys.exit(f"Bad email_check {v}. Allowed: {', '.join(x for x in EMAIL_CHECKS if x)}")
+        if k == "reply_intent" and v not in REPLY_INTENTS:
+            sys.exit(f"Bad reply_intent {v}. Allowed: {', '.join(x for x in REPLY_INTENTS if x)}")
         if k == "grade":
             v = v.upper()
         pairs[k] = v
@@ -193,7 +199,11 @@ def cmd_stats(a):
     by = lambda key: {v: sum(1 for r in rows if (r[key] or "-") == v) for v in sorted({r[key] or "-" for r in rows})}
     print(f"total leads : {len(rows)}")
     print(f"with email  : {sum(1 for r in rows if r['emails'])}")
+    if any(r.get("email_check") for r in rows):
+        print(f"email check : {by('email_check')}")
     print(f"by status   : {by('status')}")
+    if any(r.get("reply_intent") for r in rows):
+        print(f"reply intent: {by('reply_intent')}")
     print(f"by grade    : {by('grade')}")
     print(f"by country  : {by('country')}")
     drafts = list(c.drafts.glob("*.md")) if c.drafts.exists() else []
@@ -211,6 +221,17 @@ def cmd_export(a):
         w.writeheader()
         w.writerows(rows)
     print(f"exported {len(rows)} rows -> {out.resolve()}")
+
+
+def cmd_delete(a):
+    c = Campaign(a.campaign)
+    c.require()
+    rows = c.load()
+    targets = set(a.ids)
+    kept = [r for r in rows if r["id"] not in targets and r.get("domain") not in targets]
+    removed = len(rows) - len(kept)
+    c.save(kept)
+    print(f"deleted {removed} lead(s), remaining={len(kept)}")
 
 
 def cmd_suppress(a):
@@ -264,6 +285,9 @@ def main():
     s = sub.add_parser("export"); s.add_argument("campaign"); s.add_argument("--out", required=True)
     s.add_argument("--status"); s.add_argument("--grade"); s.add_argument("--has-email", action="store_true")
     s.set_defaults(fn=cmd_export)
+
+    s = sub.add_parser("delete"); s.add_argument("campaign"); s.add_argument("ids", nargs="+")
+    s.set_defaults(fn=cmd_delete)
 
     s = sub.add_parser("suppress"); s.add_argument("campaign"); s.add_argument("items", nargs="+")
     s.add_argument("--bounced", action="store_true", help="mark matching leads as bounced")
