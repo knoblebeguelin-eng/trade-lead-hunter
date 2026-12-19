@@ -156,7 +156,7 @@ def validate(path: Path, meta: dict, body: str, leads: dict, log: list[dict], su
     if words > 180:
         warnings.append(f"long body ({words} words; aim for 60-120)")
     if words < 25:
-        warnings.append(f"very short body ({words} words)")
+        warnings.append(f"very short body ({words} word{'' if words == 1 else 's'})")
     if SPAMMY.search(meta.get("subject", "") + " " + body):
         warnings.append("spam-trigger wording found")
     if re.search(r"\{[A-Za-z_ ]+\}|\[(?:name|company|your name)\]", body + meta.get("subject", ""), re.I):

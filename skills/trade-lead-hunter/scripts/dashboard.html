@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>外贸猎客 · 客户面板</title>
+<style>
+  :root{--bg:#f5f6f8;--card:#fff;--line:#e4e7ec;--text:#1d2939;--muted:#667085;--pri:#1570ef;--pri-weak:#eff8ff;
+        --ok:#12b76a;--warn:#f79009;--err:#f04438;--A:#12b76a;--B:#2e90fa;--C:#f79009;--D:#98a2b3}
+  *{box-sizing:border-box}
+  body{margin:0;font:14px/1.5 -apple-system,"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;background:var(--bg);color:var(--text)}
+  header{display:flex;align-items:center;gap:16px;padding:12px 24px;background:#101828;color:#fff}
+  header h1{font-size:17px;margin:0;font-weight:600}
+  header select{padding:6px 10px;border-radius:6px;border:0;font-size:14px;min-width:200px;color:var(--text);background:#fff}
+  header .root{color:#98a2b3;font-size:12px;margin-left:auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:45%}
+  nav{display:flex;gap:4px;padding:0 24px;background:#fff;border-bottom:1px solid var(--line)}
+  nav button{border:0;background:none;padding:12px 14px;font-size:14px;color:var(--muted);cursor:pointer;border-bottom:2px solid transparent}
+  nav button.on{color:var(--pri);border-color:var(--pri);font-weight:600}
+  main{padding:20px 24px;max-width:1500px;margin:0 auto}
+  .cards{display:grid;grid-template-columns:repeat(6,1fr);gap:12px;margin-bottom:18px}
+  @media(max-width:1100px){.cards{grid-template-columns:repeat(3,1fr)}}
+  @media(max-width:600px){.cards{grid-template-columns:repeat(2,1fr)}}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+  .card .n{font-size:26px;font-weight:700}.card .l{color:var(--muted);font-size:13px}
+  .panel{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px}
+  .panel h3{margin:0 0 12px;font-size:15px}
+  .bars div{display:flex;align-items:center;gap:8px;margin:5px 0}
+  .bars span.k{width:110px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .bars span.b{height:14px;background:var(--pri);border-radius:3px;min-width:2px}
+  .grid2{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+  @media(max-width:860px){.grid2{grid-template-columns:1fr}}
+  .toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}
+  input,select,textarea{font:inherit;padding:7px 10px;border:1px solid var(--line);border-radius:6px;background:#fff}
+  input[type=search]{min-width:240px}
+  button.btn{padding:7px 14px;border-radius:6px;border:1px solid var(--line);background:#fff;cursor:pointer;font:inherit}
+  button.pri{background:var(--pri);color:#fff;border-color:var(--pri)}
+  button.danger{color:var(--err)}
+  table{width:100%;border-collapse:collapse;background:#fff}
+  th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+  th{background:#f9fafb;font-weight:600;color:var(--muted);cursor:pointer;user-select:none;white-space:nowrap;position:sticky;top:0}
+  tbody tr:hover{background:var(--pri-weak);cursor:pointer}
+  .tablewrap{max-height:calc(100vh - 230px);overflow:auto;border:1px solid var(--line);border-radius:10px}
+  .g{display:inline-block;min-width:22px;text-align:center;border-radius:4px;color:#fff;font-weight:700;padding:0 6px}
+  .gA{background:var(--A)}.gB{background:var(--B)}.gC{background:var(--C)}.gD{background:var(--D)}
+  .tag{display:inline-block;padding:1px 8px;border-radius:10px;background:#f2f4f7;font-size:12px;white-space:nowrap}
+  .muted{color:var(--muted)} .small{font-size:12px}
+  .err{color:var(--err)} .warn{color:var(--warn)} .ok{color:var(--ok)}
+  .drawer{position:fixed;top:0;right:0;width:min(720px,100%);height:100%;background:#fff;box-shadow:-8px 0 30px rgba(0,0,0,.15);
+          transform:translateX(100%);transition:transform .2s;z-index:10;display:flex;flex-direction:column}
+  .drawer.open{transform:none}
+  .drawer .hd{padding:14px 18px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px}
+  .drawer .hd h2{margin:0;font-size:16px;flex:1;overflow:hidden;text-overflow:ellipsis}
+  .drawer .bd{padding:16px 18px;overflow:auto;flex:1}
+  .kv{display:grid;grid-template-columns:110px 1fr;gap:6px 12px;margin-bottom:14px}
+  .kv b{color:var(--muted);font-weight:500}
+  .kv div{word-break:break-all}
+  .edit{display:grid;grid-template-columns:110px 1fr;gap:8px 12px;align-items:center;margin-bottom:14px}
+  pre{white-space:pre-wrap;word-break:break-word;background:#f9fafb;border:1px solid var(--line);border-radius:8px;padding:12px;font-size:12.5px;max-height:420px;overflow:auto}
+  textarea.draft{width:100%;height:55vh;font-family:Consolas,"Microsoft YaHei",monospace;font-size:13px}
+  .toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#101828;color:#fff;padding:10px 18px;border-radius:8px;opacity:0;transition:opacity .2s;z-index:20;pointer-events:none}
+  .toast.show{opacity:1}
+  .empty{padding:40px;text-align:center;color:var(--muted)}
+  .note{background:#fffaeb;border:1px solid #fedf89;border-radius:8px;padding:10px 14px;margin-bottom:14px;color:#93370d}
+  a{color:var(--pri)}
+</style>
+</head>
+<body>
+<header>
+  <h1>🎯 外贸猎客 · 客户面板</h1>
+  <select id="camp"></select>
+  <span class="root" id="root"></span>
+</header>
+<nav id="tabs">
+  <button data-t="overview" class="on">概览</button>
+  <button data-t="leads">客户</button>
+  <button data-t="drafts">开发信草稿</button>
+  <button data-t="log">发送记录</button>
+  <button data-t="supp">退订名单</button>
+  <button data-t="profile">项目画像</button>
+</nav>
+<main id="view"></main>
+<aside class="drawer" id="drawer"><div class="hd"><h2 id="dtitle"></h2><button class="btn" id="dclose">关闭</button></div><div class="bd" id="dbody"></div></aside>
+<div class="toast" id="toast"></div>
+
+<script>
+"use strict";
+const ST = {new:"新线索",enriched:"已补全",scored:"已打分",drafted:"已写信",sent:"已发送",replied:"已回复",meeting:"约谈中",won:"已成交",bounced:"退信",unsubscribed:"已退订",skip:"不合适",error:"抓取失败"};
+const FIELD_CN = {company:"公司",website:"官网",country:"国家",city:"城市",address:"地址",category:"类型",description:"简介",emails:"邮箱",phones:"电话",whatsapp:"WhatsApp",linkedin:"LinkedIn",facebook:"Facebook",instagram:"Instagram",twitter:"X/Twitter",youtube:"YouTube",tiktok:"TikTok",contact_page:"联系页",contact_name:"联系人",contact_role:"职位",rating:"评分",reviews:"评论数",source:"来源",source_url:"来源链接",score:"分数",grade:"分级",score_reason:"打分依据",hook:"开信切入点",status:"状态",verified:"联系方式来源",notes:"备注",created_at:"创建时间",updated_at:"更新时间"};
+let META=null, CAMP="", LEADS=[], TAB="overview", SORT={k:"score",d:-1};
+const $ = s => document.querySelector(s);
+const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const safeUrl = u => /^https?:\/\//i.test(u||"") ? esc(u) : "";
+const link = (u, label) => safeUrl(u) ? `<a href="${safeUrl(u)}" target="_blank" rel="noopener noreferrer">${esc(label||u)}</a>` : esc(u);
+const SRC = {web_search:"AI 联网搜索",google_maps:"谷歌地图",manual:"手动添加",test:"测试"};
+const VER = {site:"对方官网上找到",no:"未核实",yes:"已核实"};
+const grade = g => g ? `<span class="g g${esc(g)}">${esc(g)}</span>` : '<span class="muted">-</span>';
+const stTag = s => `<span class="tag">${esc(ST[s]||s||"-")}</span>`;
+const MSG_CN = [
+  [/^missing 'to'$/, "缺少收件人 to"],
+  [/^invalid single address in 'to': (.*)$/, "收件人地址无效（只能填一个）：$1"],
+  [/^address type should not be cold-emailed: (.*)$/, "这类地址不应发开发信（如 privacy@ / noreply@ / jobs@）：$1"],
+  [/^suppressed: (.*)$/, "在退订名单中：$1"],
+  [/^missing 'subject'$/, "缺少主题 subject"],
+  [/^lead_id '(.*)' not found in leads.csv$/, "客户库里找不到 lead_id：$1"],
+  [/^lead status is '(.*)'$/, (m,s)=>`客户状态为“${ST[s]||s}”，不应再发`],
+  [/^already emailed (.*) on (.*) \(set followup: 1 for a follow-up\)$/, "$2 已经给 $1 发过（跟进信请在头信息加 followup: 1）"],
+  [/^follow-up draft but no previous email logged to this address$/, "这是跟进信，但没有给该地址发过首封"],
+  [/^follow-up on the same day as previous email$/, "跟进信不能和上一封同一天发"],
+  [/^long body \((\d+) words; aim for 60-120\)$/, "正文偏长（$1 词，建议 60–120）"],
+  [/^very short body \((\d+) words?\)$/, "正文太短（$1 词）"],
+  [/^spam-trigger wording found$/, "含垃圾邮件常见词（如 free、best price、!!）"],
+  [/^unfilled template placeholder in subject\/body$/, "主题或正文里有未替换的占位符（如 {name}）"],
+  [/^more than 2 links$/, "链接超过 2 个"],
+  [/^paragraph looks hard-wrapped.*$/, "段落里有手动换行（每段请写成一行，否则对方收到会句子中间断开）"],
+];
+const cn = msg => { for(const [re,rep] of MSG_CN){ if(re.test(msg)) return msg.replace(re, rep) } return msg };
+function toast(msg){const t=$("#toast");t.textContent=msg;t.classList.add("show");clearTimeout(t._h);t._h=setTimeout(()=>t.classList.remove("show"),2200)}
+async function api(path, body){
+  const opt = body===undefined ? {} : {method:"POST",headers:{"Content-Type":"application/json","X-TLH":"1"},body:JSON.stringify(body)};
+  const r = await fetch(path, opt); const j = await r.json().catch(()=>({error:"响应解析失败"}));
+  if(!r.ok) throw new Error(j.error||r.statusText); return j;
+}
+const q = p => `${p}${p.includes("?")?"&":"?"}c=${encodeURIComponent(CAMP)}`;
+
+async function init(){
+  META = await api("/api/meta");
+  $("#root").textContent = "数据目录：" + META.root;
+  const sel = $("#camp");
+  if(!META.campaigns.length){
+    sel.innerHTML = "<option>（暂无项目）</option>";
+    $("#view").innerHTML = `<div class="empty">在数据目录下还没有获客项目。<br>先让 AI 帮你“开一个获客项目”，或运行：<br><code>python leads.py init trade-leads/我的项目</code></div>`;
+    return;
+  }
+  sel.innerHTML = META.campaigns.map(c=>`<option>${esc(c)}</option>`).join("");
+  const saved = localStorage.getItem("tlh_camp"); CAMP = META.campaigns.includes(saved) ? saved : META.campaigns[0];
+  sel.value = CAMP;
+  sel.onchange = () => {CAMP = sel.value; localStorage.setItem("tlh_camp", CAMP); render()};
+  document.querySelectorAll("#tabs button").forEach(b=>b.onclick=()=>{TAB=b.dataset.t;document.querySelectorAll("#tabs button").forEach(x=>x.classList.toggle("on",x===b));render()});
+  render();
+}
+async function render(){
+  closeDrawer();
+  try{ await ({overview,leads:leadsView,drafts:draftsView,log:logView,supp:suppView,profile:profileView})[TAB]() }
+  catch(e){ $("#view").innerHTML = `<div class="empty err">加载失败：${esc(e.message)}</div>` }
+}
+
+// ---------- 概览 ----------
+function bars(obj, labeler){
+  const entries = Object.entries(obj).sort((a,b)=>b[1]-a[1]); const max = Math.max(1,...entries.map(e=>e[1]));
+  return `<div class="bars">${entries.map(([k,v])=>`<div><span class="k" title="${esc(k)}">${labeler?labeler(k):esc(k)}</span><span class="b" style="width:${Math.round(v/max*260)}px"></span><span>${v}</span></div>`).join("")||'<span class="muted">暂无</span>'}</div>`;
+}
+async function overview(){
+  const s = await api(q("/api/stats"));
+  const A = s.by_grade.A||0, B = s.by_grade.B||0;
+  $("#view").innerHTML = `
+    <div class="cards">
+      <div class="card"><div class="n">${s.total}</div><div class="l">客户总数</div></div>
+      <div class="card"><div class="n">${s.with_email}</div><div class="l">找到邮箱</div></div>
+      <div class="card"><div class="n">${A} / ${B}</div><div class="l">A 级 / B 级客户</div></div>
+      <div class="card"><div class="n">${s.drafts}</div><div class="l">待发草稿</div></div>
+      <div class="card"><div class="n">${s.sent_total}</div><div class="l">累计已发（今日 ${s.sent_today}）</div></div>
+      <div class="card"><div class="n">${s.by_status.replied||0}</div><div class="l">已回复</div></div>
+    </div>
+    <div class="grid2">
+      <div class="panel"><h3>客户分级</h3>${bars(s.by_grade, k=>k==="-"?"未打分":k+" 级")}</div>
+      <div class="panel"><h3>跟进状态</h3>${bars(s.by_status, k=>esc(ST[k]||k))}</div>
+      <div class="panel"><h3>国家分布</h3>${bars(s.by_country, k=>k==="-"?"未知":esc(k))}</div>
+    </div>`;
+}
+
+// ---------- 客户 ----------
+async function leadsView(){
+  LEADS = await api(q("/api/leads"));
+  const countries = [...new Set(LEADS.map(r=>r.country).filter(Boolean))].sort();
+  $("#view").innerHTML = `
+    <div class="toolbar">
+      <input type="search" id="kw" placeholder="搜索公司 / 邮箱 / 官网 / 备注…">
+      <select id="fg"><option value="">全部分级</option>${["A","B","C","D","-"].map(g=>`<option value="${g}">${g==="-"?"未打分":g+" 级"}</option>`).join("")}</select>
+      <select id="fs"><option value="">全部状态</option>${META.statuses.map(s=>`<option value="${s}">${esc(ST[s]||s)}</option>`).join("")}</select>
+      <select id="fc"><option value="">全部国家</option>${countries.map(c=>`<option>${esc(c)}</option>`).join("")}</select>
+      <label class="small"><input type="checkbox" id="fe"> 只看有邮箱</label>
+      <span class="muted small" id="cnt"></span>
+      <span style="flex:1"></span>
+      <button class="btn" id="exp">导出当前筛选 CSV</button>
+    </div>
+    <div class="tablewrap"><table><thead><tr>
+      ${[["grade","分级"],["score","分数"],["company","公司"],["country","国家"],["category","类型"],["emails","邮箱"],["status","状态"],["updated_at","更新时间"]].map(([k,l])=>`<th data-k="${k}">${l}${SORT.k===k?(SORT.d>0?" ▲":" ▼"):""}</th>`).join("")}
+    </tr></thead><tbody id="tb"></tbody></table></div>`;
+  ["kw","fg","fs","fc","fe"].forEach(id=>$("#"+id).addEventListener("input",drawLeads));
+  document.querySelectorAll("th[data-k]").forEach(th=>th.onclick=()=>{const k=th.dataset.k;SORT={k,d:SORT.k===k?-SORT.d:(k==="score"?-1:1)};leadsView()});
+  $("#exp").onclick=()=>{const g=$("#fg").value, s=$("#fs").value; location.href=q(`/api/export?grade=${encodeURIComponent(g==="-"?"":g)}&status=${encodeURIComponent(s)}`)};
+  drawLeads();
+}
+function filtered(){
+  const kw=$("#kw").value.trim().toLowerCase(), g=$("#fg").value, s=$("#fs").value, c=$("#fc").value, e=$("#fe").checked;
+  let rows = LEADS.filter(r=>(!kw||[r.company,r.emails,r.website,r.notes,r.city,r.description].join(" ").toLowerCase().includes(kw))
+    &&(!g||(g==="-"?!r.grade:r.grade===g))&&(!s||r.status===s)&&(!c||r.country===c)&&(!e||r.emails));
+  const k=SORT.k, d=SORT.d;
+  rows.sort((a,b)=>{let x=a[k]||"",y=b[k]||""; if(k==="score"){x=parseFloat(x)||-1;y=parseFloat(y)||-1} return x>y?d:x<y?-d:0});
+  return rows;
+}
+function drawLeads(){
+  const rows = filtered();
+  $("#cnt").textContent = `共 ${rows.length} / ${LEADS.length} 条`;
+  $("#tb").innerHTML = rows.map(r=>`<tr data-id="${esc(r.id)}">
+    <td>${grade(r.grade)}</td><td>${esc(r.score)||'<span class="muted">-</span>'}</td>
+    <td><b>${esc(r.company)}</b><div class="muted small">${esc(r.website)}</div></td>
+    <td>${esc(r.country)}<div class="muted small">${esc(r.city)}</div></td><td class="small">${esc(r.category)}</td>
+    <td class="small">${esc(r.emails).split(";").join("<br>")||'<span class="muted">-</span>'}</td>
+    <td>${stTag(r.status)}</td><td class="small muted">${esc(r.updated_at)}</td></tr>`).join("") || `<tr><td colspan="8" class="empty">没有符合条件的客户</td></tr>`;
+  document.querySelectorAll("#tb tr[data-id]").forEach(tr=>tr.onclick=()=>openLead(tr.dataset.id));
+}
+async function openLead(id){
+  const r = LEADS.find(x=>x.id===id); if(!r) return;
+  const show = ["website","country","city","address","category","description","emails","phones","whatsapp","contact_name","contact_role","contact_page","linkedin","facebook","instagram","twitter","youtube","tiktok","rating","reviews","source","source_url","verified","created_at","updated_at"];
+  const urlish = new Set(["website","contact_page","linkedin","facebook","instagram","twitter","youtube","tiktok","source_url"]);
+  openDrawer(r.company||r.id, `
+    <div class="kv">${show.filter(k=>r[k]).map(k=>`<b>${FIELD_CN[k]||k}</b><div>${urlish.has(k)?link(r[k]):k==="source"?esc(SRC[r[k]]||r[k]):k==="verified"?esc(VER[r[k]]||r[k]):esc(r[k]).split(";").join("<br>")}</div>`).join("")}</div>
+    <h3>评估与跟进</h3>
+    <div class="edit">
+      <b>分级</b><select id="e_grade">${["","A","B","C","D"].map(g=>`<option value="${g}" ${r.grade===g?"selected":""}>${g||"未打分"}</option>`).join("")}</select>
+      <b>分数</b><input id="e_score" type="number" min="0" max="100" value="${esc(r.score)}">
+      <b>状态</b><select id="e_status">${META.statuses.map(s=>`<option value="${s}" ${r.status===s?"selected":""}>${esc(ST[s]||s)}</option>`).join("")}</select>
+      <b>打分依据</b><textarea id="e_score_reason" rows="2">${esc(r.score_reason)}</textarea>
+      <b>开信切入点</b><textarea id="e_hook" rows="2">${esc(r.hook)}</textarea>
+      <b>联系人</b><input id="e_contact_name" value="${esc(r.contact_name)}">
+      <b>备注</b><textarea id="e_notes" rows="3">${esc(r.notes)}</textarea>
+      <span></span><div><button class="btn pri" id="save">保存</button></div>
+    </div>
+    <h3>官网文字快照 <span class="muted small">（AI 打分依据）</span></h3><pre id="snap">加载中…</pre>`);
+  $("#save").onclick = async () => {
+    const changes = {}; ["grade","score","status","score_reason","hook","contact_name","notes"].forEach(k=>{const v=$("#e_"+k).value; if(v!==(r[k]||"")) changes[k]=v});
+    if(!Object.keys(changes).length) return toast("没有修改");
+    try{ const nr = await api(q("/api/lead"), {id:r.id, changes}); Object.assign(r, nr); drawLeads(); toast("已保存") } catch(e){ toast("保存失败："+e.message) }
+  };
+  try{ const p = await api(q(`/api/page?id=${encodeURIComponent(id)}`)); $("#snap").textContent = p.text || "（还没有快照，先运行 enrich.py 补全联系方式）" } catch(e){ $("#snap").textContent = e.message }
+}
+
+// ---------- 草稿 ----------
+async function draftsView(){
+  const ds = await api(q("/api/drafts"));
+  const ok = ds.filter(d=>!d.errors.length).length;
+  $("#view").innerHTML = `
+    <div class="note">面板里只能<b>查看和修改</b>草稿，不能发信。发信请让 AI 运行 <code>send.py</code>：先演练，你确认后再发送。</div>
+    <div class="toolbar"><span>共 ${ds.length} 封草稿，<span class="ok">${ok} 封可发送</span>，<span class="err">${ds.length-ok} 封有错误</span></span></div>
+    <div class="tablewrap"><table><thead><tr><th>文件</th><th>收件人</th><th>主题</th><th>词数</th><th>检查结果</th></tr></thead><tbody>
+    ${ds.map(d=>`<tr data-n="${esc(d.name)}"><td class="small">${esc(d.name)}${d.followup!=="0"&&d.followup?` <span class="tag">跟进 ${esc(d.followup)}</span>`:""}</td><td>${esc(d.to)}</td><td>${esc(d.subject)}</td><td>${d.words}</td>
+      <td class="small">${d.errors.map(e=>`<div class="err">✗ ${esc(cn(e))}</div>`).join("")}${d.warnings.map(w=>`<div class="warn">! ${esc(cn(w))}</div>`).join("")}${!d.errors.length&&!d.warnings.length?'<span class="ok">✓ 通过</span>':""}</td></tr>`).join("")
+      || '<tr><td colspan="5" class="empty">还没有草稿。让 AI “给 A 级客户写开发信”。</td></tr>'}
+    </tbody></table></div>`;
+  document.querySelectorAll("tr[data-n]").forEach(tr=>tr.onclick=()=>openDraft(tr.dataset.n));
+}
+async function openDraft(name){
+  const d = await api(q(`/api/draft?name=${encodeURIComponent(name)}`));
+  openDrawer(name, `<p class="muted small">格式：开头 --- 之间写 to / subject / lead_id，下面是正文。每段写成一行。</p>
+    <textarea class="draft" id="dtext">${esc(d.content)}</textarea>
+    <div class="toolbar" style="margin-top:10px"><button class="btn pri" id="dsave">保存并重新检查</button><span style="flex:1"></span><button class="btn danger" id="ddel">删除草稿</button></div>`);
+  $("#dsave").onclick = async()=>{ try{ await api(q("/api/draft"),{name,content:$("#dtext").value}); toast("已保存"); draftsView(); closeDrawer() }catch(e){ toast("保存失败："+e.message) } };
+  $("#ddel").onclick = async()=>{ if(!confirm("确定删除这封草稿？（会移到 drafts/deleted/，可恢复）")) return; try{ await api(q("/api/draft/delete"),{name}); toast("已删除"); closeDrawer(); draftsView() }catch(e){ toast(e.message) } };
+}
+
+// ---------- 发送记录 ----------
+async function logView(){
+  const log = await api(q("/api/log"));
+  $("#view").innerHTML = `<div class="tablewrap"><table><thead><tr><th>发送时间</th><th>收件人</th><th>主题</th><th>客户</th><th>类型</th></tr></thead><tbody>
+    ${log.map(r=>`<tr><td class="small">${esc(r.sent_at)}</td><td>${esc(r.to)}</td><td>${esc(r.subject)}</td><td class="small">${esc(r.lead_id)}</td><td>${r.followup&&r.followup!=="0"?`<span class="tag">跟进 ${esc(r.followup)}</span>`:'<span class="tag">首封</span>'}</td></tr>`).join("")
+      || '<tr><td colspan="5" class="empty">还没有发送记录</td></tr>'}</tbody></table></div>`;
+}
+
+// ---------- 退订名单 ----------
+async function suppView(){
+  const list = await api(q("/api/suppression"));
+  $("#view").innerHTML = `
+    <div class="panel"><h3>添加到退订 / 拉黑名单</h3>
+      <div class="toolbar"><input id="sitem" placeholder="邮箱，如 a@b.com；或整个域名，如 @b.com" style="min-width:340px"><button class="btn pri" id="sadd">添加</button></div>
+      <p class="muted small">名单里的邮箱和域名永远不会再收到邮件；对应客户的状态会自动改为“已退订”。</p></div>
+    <div class="panel"><h3>当前名单（${list.length}）</h3>
+      ${list.map(i=>`<div style="display:flex;gap:10px;align-items:center;padding:4px 0;border-bottom:1px solid var(--line)"><span style="flex:1">${esc(i)}</span><button class="btn danger" data-i="${esc(i)}">移除</button></div>`).join("")||'<span class="muted">空</span>'}</div>`;
+  $("#sadd").onclick = async()=>{ try{ await api(q("/api/suppress"),{item:$("#sitem").value}); toast("已添加"); suppView() }catch(e){ toast(e.message) } };
+  document.querySelectorAll("button[data-i]").forEach(b=>b.onclick=async()=>{ if(!confirm("确定移除？移除后可能再次给对方发信。")) return; await api(q("/api/unsuppress"),{item:b.dataset.i}); suppView() });
+}
+
+// ---------- 项目画像 ----------
+async function profileView(){
+  const p = await api(q("/api/profile"));
+  $("#view").innerHTML = `<div class="panel"><h3>项目画像 profile.md</h3><p class="muted small">开发信只能使用这里写过的卖点。修改请编辑项目文件夹里的 profile.md，或让 AI 帮你更新。</p><pre style="max-height:none">${esc(p.text)||"（空）"}</pre></div>`;
+}
+
+// ---------- drawer ----------
+function openDrawer(title, html){ $("#dtitle").textContent = title; $("#dbody").innerHTML = html; $("#drawer").classList.add("open") }
+function closeDrawer(){ $("#drawer").classList.remove("open") }
+$("#dclose").onclick = closeDrawer;
+document.addEventListener("keydown", e=>{ if(e.key==="Escape") closeDrawer() });
+init().catch(e=>{ $("#view").innerHTML = `<div class="empty err">无法连接面板服务：${esc(e.message)}</div>` });
+</script>
+</body>
+</html>

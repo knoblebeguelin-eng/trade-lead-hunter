@@ -132,6 +132,10 @@ send.py enforces: suppression list, no duplicate sends, daily cap, random delay 
 opt-out footer, and logs to `sent_log.csv` while updating lead status to `sent`.
 
 ### Follow-up & maintenance
+- **Visual dashboard (中文面板)**: `python "<SKILL_DIR>/scripts/dashboard.py" --root trade-leads` opens
+  http://127.0.0.1:8765 — stats, searchable lead table, edit grade/status/notes, website snapshots,
+  draft review/edit with live checks, sent log, suppression list, CSV export. Localhost only; it cannot
+  send email. Offer it to the user whenever they want to browse or review results themselves.
 - Replies / bounces / unsubscribes: `leads.py update <c> <id> --set status=replied` (or `bounced`,
   `unsubscribed`) and add unsubscribes/bounces with `leads.py suppress <c> email@x.com`.
 - Follow-up emails (3–5 days, then 7–10 days later): write new drafts with `followup: 1` in the front
@@ -146,5 +150,6 @@ opt-out footer, and logs to `sent_log.csv` while updating lead status to `sent`.
 | `enrich.py` | Crawl websites → emails, phones, socials, page snapshot |
 | `maps_scraper.py` | Google Maps search → business listings (optional, Playwright) |
 | `send.py` | Validate drafts, dry run, rate-limited SMTP sending |
+| `dashboard.py` | Local Chinese web dashboard (view/edit leads & drafts, export) |
 
 Run any script with `-h` for all options.
