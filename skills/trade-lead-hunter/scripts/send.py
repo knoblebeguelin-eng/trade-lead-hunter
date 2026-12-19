@@ -29,7 +29,7 @@ from email.utils import formataddr, formatdate, make_msgid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import Campaign, is_suppressed, now, today  # noqa: E402
+from _common import Campaign, int_range, is_suppressed, now, today  # noqa: E402
 
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,24}$")
 BLOCKED_LOCAL = ("noreply", "no-reply", "donotreply", "privacy", "datenschutz", "abuse", "postmaster",
@@ -52,10 +52,45 @@ def load_config(c: Campaign) -> dict:
             cfg[k] = os.environ[var]
     if isinstance(cfg.get("starttls"), str):
         cfg["starttls"] = cfg["starttls"].lower() in ("1", "true", "yes")
-    cfg["port"] = int(cfg.get("port") or 465)
+    if cfg.get("port") in (None, ""):
+        cfg["port"] = 465
     if isinstance(cfg.get("ssl"), str):
         cfg["ssl"] = cfg["ssl"].lower() in ("1", "true", "yes")
     cfg["from_email"] = cfg.get("from_email") or cfg.get("user", "")
+    return validate_config(cfg)
+
+
+def validate_config(cfg: dict) -> dict:
+    """Reject zero/negative/non-numeric limits instead of silently misbehaving."""
+    problems = []
+
+    def num(key, kind, lo, hi=None):
+        raw = cfg.get(key)
+        try:
+            if isinstance(raw, bool):
+                raise ValueError
+            v = kind(raw)
+            if v != v:  # NaN
+                raise ValueError
+        except (TypeError, ValueError):
+            problems.append(f"'{key}' must be a number, got {raw!r}")
+            return
+        if kind is int and isinstance(raw, float) and raw != int(raw):
+            problems.append(f"'{key}' must be a whole number, got {raw!r}")
+            return
+        if v < lo or (hi is not None and v > hi):
+            problems.append(f"'{key}' must be between {lo} and {hi}, got {raw!r}")
+            return
+        cfg[key] = v
+
+    num("port", int, 1, 65535)
+    num("daily_cap", int, 1, 2000)
+    num("min_delay", float, 0, 3600)
+    num("max_delay", float, 0, 3600)
+    if not problems and cfg["max_delay"] < cfg["min_delay"]:
+        problems.append(f"'max_delay' ({cfg['max_delay']}) must be >= 'min_delay' ({cfg['min_delay']})")
+    if problems:
+        sys.exit("Invalid smtp.json settings:\n  - " + "\n  - ".join(problems))
     return cfg
 
 
@@ -160,15 +195,21 @@ def connect(cfg: dict) -> smtplib.SMTP:
         if not cfg.get(k) or "YOUR_" in str(cfg.get(k)):
             sys.exit(f"SMTP '{k}' not configured. Fill smtp.json in the campaign folder (see templates/smtp.example.json).")
     ctx = ssl.create_default_context()
-    if cfg["ssl"]:
-        s = smtplib.SMTP_SSL(cfg["host"], cfg["port"], context=ctx, timeout=30)
-    else:
-        s = smtplib.SMTP(cfg["host"], cfg["port"], timeout=30)
-        s.ehlo()
-        if cfg.get("starttls", True):
-            s.starttls(context=ctx)
+    try:
+        if cfg["ssl"]:
+            s = smtplib.SMTP_SSL(cfg["host"], cfg["port"], context=ctx, timeout=30)
+        else:
+            s = smtplib.SMTP(cfg["host"], cfg["port"], timeout=30)
             s.ehlo()
-    s.login(cfg["user"], cfg["password"])
+            if cfg.get("starttls", True):
+                s.starttls(context=ctx)
+                s.ehlo()
+        s.login(cfg["user"], cfg["password"])
+    except smtplib.SMTPAuthenticationError as e:
+        sys.exit(f"SMTP login failed ({e.smtp_code}). Check user / app password (授权码) in smtp.json.")
+    except (OSError, smtplib.SMTPException) as e:
+        sys.exit(f"Cannot connect to SMTP server {cfg['host']}:{cfg['port']} (ssl={cfg['ssl']}): {e}\n"
+                 f"Check host/port/ssl in smtp.json (465 -> ssl true, 587 -> ssl false).")
     return s
 
 
@@ -177,9 +218,9 @@ def main():
     ap.add_argument("campaign")
     ap.add_argument("--send", action="store_true", help="actually send (otherwise dry run)")
     ap.add_argument("--test-to", help="send the first valid draft to this address only (subject prefixed [TEST])")
-    ap.add_argument("--limit", type=int, help="max emails this run")
+    ap.add_argument("--limit", type=int_range(1), help="max emails this run (>= 1)")
     ap.add_argument("--only", action="append", help="only these draft file names or lead ids")
-    ap.add_argument("--show", type=int, default=2, help="number of full previews in dry run")
+    ap.add_argument("--show", type=int_range(0, 50), default=2, help="number of full previews in dry run")
     a = ap.parse_args()
 
     c = Campaign(a.campaign)
@@ -217,7 +258,9 @@ def main():
 
     sent_today = sum(1 for r in log if r["date"] == today())
     cap_left = max(0, int(cfg["daily_cap"]) - sent_today)
-    n = min(len(valid), cap_left, a.limit or 10**9)
+    n = min(len(valid), cap_left)
+    if a.limit is not None:
+        n = min(n, a.limit)
     print(f"\n{len(valid)}/{len(drafts)} drafts valid | sent today {sent_today}/{cfg['daily_cap']} | "
           f"this run would send {n}")
 

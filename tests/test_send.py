@@ -103,6 +103,7 @@ class SendTest(unittest.TestCase):
             self.assertNotIn("sent -> buyer@a.com", out)
             self.assertIn("already emailed buyer@a.com", out)
         srv.shutdown()
+        srv.server_close()
 
 
 if __name__ == "__main__":

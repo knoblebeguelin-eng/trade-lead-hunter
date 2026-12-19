@@ -20,7 +20,7 @@ from pathlib import Path
 from urllib.parse import quote_plus, unquote, urlparse, parse_qs
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import Campaign, FIELDS, upsert  # noqa: E402
+from _common import Campaign, FIELDS, int_range, upsert  # noqa: E402
 
 SEL = {
     "feed": 'div[role="feed"]',
@@ -154,7 +154,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("queries", nargs="*", help='e.g. "tile wholesaler in Riyadh"')
     ap.add_argument("--queries-file")
-    ap.add_argument("--max", type=int, default=60, help="max results per query (Maps caps ~120)")
+    ap.add_argument("--max", type=int_range(1, 500), default=60, help="max results per query (Maps caps ~120)")
     ap.add_argument("--campaign", help="import results directly into this campaign")
     ap.add_argument("--country", help="value for the country field")
     ap.add_argument("--out", default="maps_results.csv", help="CSV output when --campaign is not given")

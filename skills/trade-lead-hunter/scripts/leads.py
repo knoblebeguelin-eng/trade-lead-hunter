@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import FIELDS, SKILL_DIR, STATUSES, Campaign, now, upsert  # noqa: E402
+from _common import FIELDS, SKILL_DIR, STATUSES, Campaign, int_range, now, upsert  # noqa: E402
 
 LEAD_ARGS = [f for f in FIELDS if f not in ("id", "domain", "created_at", "updated_at")]
 
@@ -254,7 +254,7 @@ def main():
 
     s = sub.add_parser("list"); s.add_argument("campaign")
     s.add_argument("--status"); s.add_argument("--grade"); s.add_argument("--fields")
-    s.add_argument("--has-email", action="store_true"); s.add_argument("--limit", type=int)
+    s.add_argument("--has-email", action="store_true"); s.add_argument("--limit", type=int_range(1))
     s.add_argument("--sort", choices=["score", "none"], default="none"); s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_list)
 

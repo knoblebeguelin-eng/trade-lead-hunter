@@ -27,7 +27,8 @@ from urllib.parse import urljoin, urlparse
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import Campaign, domain_of, is_platform, join_list, normalize_url, now, split_list  # noqa: E402
+from _common import (Campaign, domain_of, float_range, int_range, is_platform, join_list,  # noqa: E402
+                     normalize_url, now, split_list)
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
@@ -362,11 +363,11 @@ def main():
     ap.add_argument("--status", default="new", help="comma list of statuses to process (default: new)")
     ap.add_argument("--all", action="store_true", help="process every lead with a website")
     ap.add_argument("--id", action="append", help="only these lead ids (repeatable)")
-    ap.add_argument("--workers", type=int, default=6)
-    ap.add_argument("--max-pages", type=int, default=6, help="pages per site (homepage + contact/about)")
-    ap.add_argument("--timeout", type=float, default=15)
-    ap.add_argument("--max-chars", type=int, default=12000, help="snapshot size per lead")
-    ap.add_argument("--limit", type=int, help="max leads this run")
+    ap.add_argument("--workers", type=int_range(1, 32), default=6)
+    ap.add_argument("--max-pages", type=int_range(1, 30), default=6, help="pages per site (homepage + contact/about)")
+    ap.add_argument("--timeout", type=float_range(1, 120), default=15)
+    ap.add_argument("--max-chars", type=int_range(500, 200000), default=12000, help="snapshot size per lead")
+    ap.add_argument("--limit", type=int_range(1), help="max leads this run")
     a = ap.parse_args()
 
     c = Campaign(a.campaign)

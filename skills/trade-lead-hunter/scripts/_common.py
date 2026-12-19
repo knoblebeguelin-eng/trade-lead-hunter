@@ -40,6 +40,36 @@ def now() -> str:
     return _dt.datetime.now().replace(microsecond=0).isoformat(sep=" ")
 
 
+def int_range(lo: int, hi: int | None = None):
+    """argparse type: integer within [lo, hi]."""
+    import argparse
+
+    def check(value: str) -> int:
+        try:
+            v = int(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"must be an integer, got {value!r}")
+        if v < lo or (hi is not None and v > hi):
+            raise argparse.ArgumentTypeError(
+                f"must be >= {lo}" + (f" and <= {hi}" if hi is not None else "") + f", got {v}")
+        return v
+    return check
+
+
+def float_range(lo: float, hi: float | None = None):
+    import argparse
+
+    def check(value: str) -> float:
+        try:
+            v = float(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"must be a number, got {value!r}")
+        if v != v or v < lo or (hi is not None and v > hi):  # v != v -> NaN
+            raise argparse.ArgumentTypeError(f"must be >= {lo}" + (f" and <= {hi}" if hi else "") + f", got {value}")
+        return v
+    return check
+
+
 def today() -> str:
     return _dt.date.today().isoformat()
 
