@@ -27,7 +27,7 @@ from urllib.parse import urljoin, urlparse
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import Campaign, domain_of, join_list, normalize_url, now, split_list  # noqa: E402
+from _common import Campaign, domain_of, is_platform, join_list, normalize_url, now, split_list  # noqa: E402
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
@@ -198,11 +198,28 @@ def extract_emails(raw_html: str, text: str, cf_list: list[str]) -> list[str]:
 
 def extract_phones(raw_html: str) -> list[str]:
     phones = []
-    for m in re.finditer(r"tel:([+0-9()\s.\-/%20]{6,})", raw_html, re.I):
-        p = re.sub(r"%20", " ", m.group(1)).strip()
+    for m in re.finditer(r"tel:([^\"'<>]{6,40})", raw_html, re.I):
+        v = html.unescape(m.group(1))
+        v = re.sub(r"%20", " ", v, flags=re.I)
+        v = re.sub(r"%2B", "+", v, flags=re.I).replace("%", "")  # malformed escapes: keep the digits
+        p = re.sub(r"[^0-9+()\s.\-/]", " ", v).strip()
+        p = re.sub(r"\s+", " ", p)
         if len(re.sub(r"\D", "", p)) >= 7:
             phones.append(p)
     return phones
+
+
+def dedupe_phones(phones: list[str]) -> list[str]:
+    """Drop duplicates and fragments (same digits, or digits contained in a longer number)."""
+    out: list[tuple[str, str]] = []
+    for p in phones:
+        d = re.sub(r"\D", "", p)
+        d_cmp = d.lstrip("0")
+        if not d_cmp or any(d_cmp in od.lstrip("0") for _, od in out):
+            continue
+        out = [(op, od) for op, od in out if od.lstrip("0") not in d_cmp]
+        out.append((p, d))
+    return [p for p, _ in out]
 
 
 def rank_emails(emails: list[str], site_domain: str) -> list[str]:
@@ -275,7 +292,12 @@ def enrich_one(lead: dict, max_pages: int, timeout: float, max_chars: int) -> tu
                 queue.insert(0, "https://" + url[len("http://"):])
                 continue
             if not home_done:
-                error = f"{type(e).__name__}: {str(e)[:120]}"
+                hdrs = getattr(e, "headers", None)
+                if hdrs is not None and (hdrs.get("cf-mitigated") or "captcha" in str(hdrs).lower()):
+                    error = ("blocked by bot protection (CAPTCHA/challenge) - not bypassed; "
+                             "check this site manually in a browser")
+                else:
+                    error = f"{type(e).__name__}: {str(e)[:120]}"
             continue
         if not raw:
             continue
@@ -312,11 +334,12 @@ def enrich_one(lead: dict, max_pages: int, timeout: float, max_chars: int) -> tu
         joined = "\n".join(snapshot)
         for m in re.finditer(r"(?:tel|phone|telefon|tél|teléfono|telefone|fon|mobile|whatsapp)[^\n\d+]{0,12}(" + PHONE_TEXT_RE.pattern + ")", joined, re.I):
             digits = re.sub(r"\D", "", m.group(1))
-            if 7 <= len(digits) <= 15:
+            if 8 <= len(digits) <= 15:
                 phones.append(m.group(1).strip())
+    phones = dedupe_phones(phones)
     updates = {
         "emails": join_list(split_list(lead.get("emails", "")) + emails),
-        "phones": join_list(split_list(lead.get("phones", "")) + phones[:5]),
+        "phones": join_list(dedupe_phones(phones[:5] + split_list(lead.get("phones", "")))),
         "whatsapp": join_list(split_list(lead.get("whatsapp", "")) + wa[:3]),
         "contact_page": lead.get("contact_page") or contact_page,
     }
@@ -351,7 +374,7 @@ def main():
     c.pages.mkdir(parents=True, exist_ok=True)
     rows = c.load()
     statuses = set(a.status.split(","))
-    todo = [r for r in rows if r["website"] and (
+    todo = [r for r in rows if r["website"] and not is_platform(domain_of(r["website"])) and (
         (a.id and (r["id"] in a.id or r["domain"] in a.id)) or
         (not a.id and (a.all or r["status"] in statuses)))]
     if a.limit:

@@ -47,6 +47,8 @@ Hi Mr. Weber,
 ```
 - `to` may contain one address only. Prefer named person > role address (sales@, purchase@,
   info@). Never send to `noreply@`, `privacy@`, `jobs@`, `career@`, `abuse@`.
+- **Write each paragraph on a single line** (blank line between paragraphs). Hard-wrapped lines
+  are sent as-is and break mid-sentence in mail apps. Signature lines may be separate lines.
 - `followup: 1` (or 2) for follow-up mails — keep them even shorter, reference the first mail, add one
   new piece of value (case, new model, sample offer). Max 2 follow-ups.
 

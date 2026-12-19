@@ -50,6 +50,8 @@ def load_config(c: Campaign) -> dict:
     for k, var in env.items():
         if os.environ.get(var):
             cfg[k] = os.environ[var]
+    if isinstance(cfg.get("starttls"), str):
+        cfg["starttls"] = cfg["starttls"].lower() in ("1", "true", "yes")
     cfg["port"] = int(cfg.get("port") or 465)
     if isinstance(cfg.get("ssl"), str):
         cfg["ssl"] = cfg["ssl"].lower() in ("1", "true", "yes")
@@ -126,6 +128,11 @@ def validate(path: Path, meta: dict, body: str, leads: dict, log: list[dict], su
         errors.append("unfilled template placeholder in subject/body")
     if len(re.findall(r"https?://", body)) > 2:
         warnings.append("more than 2 links")
+    paras = [p for p in body.split("\n\n") if p.strip()]
+    wrapped = [p for p in paras[:-1] if any(len(l) > 40 and not re.search(r"[.!?:,;)]$", l.strip())
+                                            for l in p.strip().split("\n")[:-1])]
+    if wrapped:
+        warnings.append("paragraph looks hard-wrapped (put each paragraph on ONE line, or it breaks mid-sentence in mail apps)")
     return errors, warnings
 
 
@@ -158,8 +165,9 @@ def connect(cfg: dict) -> smtplib.SMTP:
     else:
         s = smtplib.SMTP(cfg["host"], cfg["port"], timeout=30)
         s.ehlo()
-        s.starttls(context=ctx)
-        s.ehlo()
+        if cfg.get("starttls", True):
+            s.starttls(context=ctx)
+            s.ehlo()
     s.login(cfg["user"], cfg["password"])
     return s
 
@@ -189,9 +197,15 @@ def main():
         return
 
     valid = []
+    seen_to: set[str] = set()
     for p in drafts:
         meta, body = parse_draft(p)
         errs, warns = validate(p, meta, body, leads, log, suppressed)
+        to_key = meta.get("to", "").lower()
+        if to_key and to_key in seen_to:
+            errs.append(f"another draft in this batch is already addressed to {meta['to']}")
+        if not errs:
+            seen_to.add(to_key)
         tag = "ERROR" if errs else ("WARN " if warns else "OK   ")
         print(f"[{tag}] {p.name:40} -> {meta.get('to', '?'):35} | {meta.get('subject', '')[:60]}")
         for e in errs:
@@ -218,9 +232,15 @@ def main():
         return
 
     if not a.send:
+        preview_cfg = cfg if cfg.get("from_email") else dict(cfg, from_email="you@example.com")
         for p, meta, body in valid[: a.show]:
+            msg = build_message(preview_cfg, meta, body)
             print("\n" + "=" * 70)
-            print(build_message(cfg if cfg.get("from_email") else dict(cfg, from_email="you@example.com"), meta, body))
+            for h in ("From", "To", "Subject", "Reply-To", "List-Unsubscribe"):
+                if msg[h]:
+                    print(f"{h}: {msg[h]}")
+            print()
+            print(msg.get_content().rstrip())
         print("\nDRY RUN — nothing sent. Re-run with --send after the user approves.")
         return
 

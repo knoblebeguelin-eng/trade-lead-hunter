@@ -220,10 +220,11 @@ def main():
         rows = c.load()
         stats = {"added": 0, "merged": 0, "unchanged": 0}
         for rec in results:
-            # without website, use name+address as identity
-            if not rec.get("website"):
-                rec["city"] = rec.get("city") or (rec.get("address", "").split(",")[-2].strip()
-                                                  if rec.get("address", "").count(",") >= 2 else "")
+            parts = [x.strip() for x in rec.get("address", "").split(",") if x.strip()]
+            if not rec.get("city") and len(parts) >= 2:
+                # "Leopoldstraße 256, 80807 München, Germany" -> "München"
+                city = re.sub(r"\b[A-Z]{0,3}[- ]?\d[\d\- ]{2,}\b", "", parts[-2]).strip(" -")
+                rec["city"] = city or parts[-2]
             _, res = upsert(rows, rec)
             stats[res] += 1
         c.save(rows)

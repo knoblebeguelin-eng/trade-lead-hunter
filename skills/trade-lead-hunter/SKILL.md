@@ -90,6 +90,8 @@ python "<SKILL_DIR>/scripts/enrich.py" trade-leads/<c> --workers 8
 Visits each lead's homepage plus contact/about/impressum pages, extracts emails (incl. obfuscated
 and Cloudflare-protected), phones, WhatsApp and social links, and saves a text snapshot to
 `pages/<id>.txt`. Options: `--status new` (default), `--all`, `--id <id>`, `--max-pages 6`.
+Leads that end in `status=error` (site down, or protected by a bot challenge — never bypassed) can be
+checked manually with your own browse tool; add any contacts you find with `leads.py update`.
 
 ### Stage 3 · Score & grade (you do this)
 For each `enriched` lead: read `profile.md` and `pages/<id>.txt` (do extra web research if the
@@ -114,7 +116,8 @@ subject: LED panels for ACME's new Munich warehouse
 Hi Mr. Weber,
 ...
 ```
-Then `leads.py update ... --set status=drafted`. Show the user 2–3 drafts for feedback and adjust
+Then `leads.py update ... --set status=drafted`. Write each paragraph on ONE line (no hard wraps).
+Show the user 2–3 drafts for feedback and adjust
 the style before writing the rest. Run `send.py <campaign>` (dry run) to validate all drafts.
 
 ### Stage 5 · Send (only after explicit approval)
