@@ -1,0 +1,19 @@
+# campaign data (contains contacts & credentials) — never commit
+trade-leads/
+smtp.json
+*.env
+.env
+maps_results.csv
+sent_log.csv
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

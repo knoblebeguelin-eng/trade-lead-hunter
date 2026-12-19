@@ -1,0 +1,15 @@
+{
+  "host": "smtp.exmail.qq.com",
+  "port": 465,
+  "ssl": true,
+  "user": "sales@your-domain.com",
+  "password": "YOUR_APP_PASSWORD_OR_AUTH_CODE",
+  "from_email": "sales@your-domain.com",
+  "from_name": "Your Name | Your Company",
+  "reply_to": "",
+  "bcc_self": false,
+  "daily_cap": 30,
+  "min_delay": 45,
+  "max_delay": 120,
+  "optout_text": "If this isn't relevant, just reply \"no thanks\" and I won't email you again."
+}
