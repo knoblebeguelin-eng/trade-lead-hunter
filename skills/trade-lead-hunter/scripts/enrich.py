@@ -70,10 +70,15 @@ _insecure_ctx.verify_mode = ssl.CERT_NONE
 
 
 class _Extractor(HTMLParser):
-    """Collect visible text, links, title and meta description."""
+    """Collect visible text, links, title and meta description while preserving tag text boundaries."""
 
     SKIP = {"script", "style", "noscript", "svg", "template", "iframe"}
-    BLOCK = {"p", "div", "br", "li", "h1", "h2", "h3", "h4", "tr", "section", "article", "footer", "header", "td"}
+    BLOCK = {
+        "p", "div", "br", "hr", "li", "ul", "ol", "h1", "h2", "h3", "h4", "h5", "h6",
+        "tr", "td", "th", "table", "section", "article", "footer", "header", "nav",
+        "aside", "main", "address", "blockquote", "dd", "dt", "dl", "figcaption", "pre",
+    }
+    INLINE_SEP = {"a", "span", "label", "strong", "b", "em", "i", "u", "small", "code", "cite", "q"}
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -100,6 +105,8 @@ class _Extractor(HTMLParser):
             self._a_text = []
         if tag in self.BLOCK:
             self.text.append("\n")
+        elif tag in self.INLINE_SEP:
+            self.text.append(" ")
         cf = d.get("data-cfemail")
         if cf:
             self.cf_emails.append(cf)
@@ -115,6 +122,10 @@ class _Extractor(HTMLParser):
         elif tag == "a" and self._in_a is not None:
             self.links.append((self._in_a, " ".join(self._a_text).strip()))
             self._in_a = None
+        if tag in self.BLOCK:
+            self.text.append("\n")
+        elif tag in self.INLINE_SEP:
+            self.text.append(" ")
 
     def handle_data(self, data):
         if self._skip:
@@ -177,6 +188,7 @@ def fetch(url: str, timeout: float) -> tuple[str, str]:
 def clean_email(e: str) -> str:
     e = html.unescape(e).strip().strip(".,;:()[]<>\"'").lower()
     e = re.sub(r"^(mailto:|%20)+", "", e)
+    e = e.split("?", 1)[0].strip()
     if not EMAIL_RE.fullmatch(e) or any(b in e for b in BAD_EMAIL_PARTS):
         return ""
     if re.search(r"\d{6,}", e.split("@")[0]):  # hash-like localparts
@@ -184,17 +196,54 @@ def clean_email(e: str) -> str:
     return e
 
 
-def extract_emails(raw_html: str, text: str, cf_list: list[str]) -> list[str]:
-    found = []
+def extract_emails_with_sources(
+    raw_html: str, text: str, cf_list: list[str], page_url: str = "",
+) -> list[tuple[str, str, str]]:
+    """Extract (email, method, page_url) prioritizing explicit published addresses (mailto / cfemail)."""
+    explicit: list[tuple[str, str]] = []
     for m in re.finditer(r"mailto:([^\"'?>\s]+)", raw_html, re.I):
-        found.append(m.group(1))
-    found += EMAIL_RE.findall(text)
-    found += EMAIL_RE.findall(html.unescape(raw_html))
+        ce = clean_email(m.group(1))
+        if ce:
+            explicit.append((ce, "mailto"))
+    for c in cf_list:
+        ce = clean_email(decode_cfemail(c))
+        if ce:
+            explicit.append((ce, "cfemail"))
+
+    explicit_addrs = {e for e, _ in explicit}
+
+    secondary: list[tuple[str, str]] = []
     for user, dom in OBFUSCATED_RE.findall(text):
-        dom = re.sub(r"\s*(?:\[\s*dot\s*\]|\(\s*dot\s*\)|\s+dot\s+)\s*", ".", dom, flags=re.I).replace(" ", "")
-        found.append(f"{user}@{dom}")
-    found += [decode_cfemail(c) for c in cf_list]
-    return [e for e in (clean_email(x) for x in found) if e]
+        dom_clean = re.sub(r"\s*(?:\[\s*dot\s*\]|\(\s*dot\s*\)|\s+dot\s+)\s*", ".", dom, flags=re.I).replace(" ", "")
+        ce = clean_email(f"{user}@{dom_clean}")
+        if ce:
+            secondary.append((ce, "obfuscated"))
+
+    # Replace HTML tags with whitespace before scanning raw HTML so adjacent tags never fuse words into emails
+    stripped_html = html.unescape(re.sub(r"<[^>]+>", " ", raw_html))
+    for cand in EMAIL_RE.findall(text) + EMAIL_RE.findall(stripped_html):
+        ce = clean_email(cand)
+        if not ce:
+            continue
+        # Guard against adjacent text prefix glued onto an explicitly published address (e.g. 'munichinfo@x.de' vs 'info@x.de')
+        if ce not in explicit_addrs and any(
+            ce.endswith(exp) and len(ce) > len(exp) and ce[: -len(exp)].isalpha()
+            for exp in explicit_addrs
+        ):
+            continue
+        secondary.append((ce, "page_text"))
+
+    out: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    for addr, method in explicit + secondary:
+        if addr not in seen:
+            seen.add(addr)
+            out.append((addr, method, page_url))
+    return out
+
+
+def extract_emails(raw_html: str, text: str, cf_list: list[str]) -> list[str]:
+    return [addr for addr, _, _ in extract_emails_with_sources(raw_html, text, cf_list)]
 
 
 def extract_phones(raw_html: str) -> list[str]:
@@ -223,12 +272,16 @@ def dedupe_phones(phones: list[str]) -> list[str]:
     return [p for p, _ in out]
 
 
-def rank_emails(emails: list[str], site_domain: str) -> list[str]:
+def rank_emails(emails: list[str], site_domain: str, explicit_set: set[str] | None = None) -> list[str]:
+    exp = explicit_set or set()
+
     def score(e):
         local, dom = e.split("@", 1)
         s = 0
         if site_domain and (dom == site_domain or dom.endswith("." + site_domain) or site_domain.endswith(dom)):
             s -= 10
+        if e in exp:
+            s -= 8  # website's explicitly published mailto / cfemail wins over incidental plain-text addresses
         if local in LOW_VALUE_LOCALPARTS or local.split(".")[0] in LOW_VALUE_LOCALPARTS:
             s += 20
         if local in ("sales", "export", "import", "purchase", "purchasing", "buying", "einkauf", "compras", "achats", "procurement"):
@@ -276,6 +329,8 @@ def enrich_one(lead: dict, max_pages: int, timeout: float, max_chars: int) -> tu
     site_domain = domain_of(start)
     visited, queue = [], [start]
     emails, phones, socials, wa = [], [], {k: [] for k in SOCIAL_PATTERNS}, []
+    email_provenance: dict[str, tuple[str, str]] = {}
+    explicit_emails: set[str] = set()
     snapshot, contact_page, title, desc, error = [], "", "", "", ""
     https_tried = start.startswith("https://")
     home_done = False
@@ -313,7 +368,14 @@ def enrich_one(lead: dict, max_pages: int, timeout: float, max_chars: int) -> tu
         except Exception:
             pass
         text = tidy_text(p.text)
-        page_emails = extract_emails(raw, text, p.cf_emails)
+        sourced = extract_emails_with_sources(raw, text, p.cf_emails, page_url=final)
+        page_emails = [addr for addr, _, _ in sourced]
+        for addr, method, src_u in sourced:
+            if method in ("mailto", "cfemail"):
+                explicit_emails.add(addr)
+                email_provenance[addr] = (method, src_u)
+            elif addr not in email_provenance:
+                email_provenance[addr] = (method, src_u)
         emails += page_emails
         phones += extract_phones(raw)
         for k, rx in SOCIAL_PATTERNS.items():
@@ -330,7 +392,15 @@ def enrich_one(lead: dict, max_pages: int, timeout: float, max_chars: int) -> tu
     if not snapshot:
         return {}, "", error or "no HTML content"
 
-    emails = rank_emails(emails, site_domain)
+    # Remove any cross-page text-only concatenation artifacts against explicit mailto/cfemail addresses
+    emails = [
+        e for e in emails
+        if e in explicit_emails or not any(
+            e.endswith(exp) and len(e) > len(exp) and e[: -len(exp)].isalpha()
+            for exp in explicit_emails
+        )
+    ]
+    emails = rank_emails(emails, site_domain, explicit_set=explicit_emails)
     if not phones:  # fall back to phone-like strings only near contact words in snapshot
         joined = "\n".join(snapshot)
         for m in re.finditer(r"(?:tel|phone|telefon|tél|teléfono|telefone|fon|mobile|whatsapp)[^\n\d+]{0,12}(" + PHONE_TEXT_RE.pattern + ")", joined, re.I):
@@ -338,11 +408,17 @@ def enrich_one(lead: dict, max_pages: int, timeout: float, max_chars: int) -> tu
             if 8 <= len(digits) <= 15:
                 phones.append(m.group(1).strip())
     phones = dedupe_phones(phones)
+    first_src_page = email_provenance[emails[0]][1] if (emails and emails[0] in email_provenance) else ""
+    source_summary = "; ".join(
+        f"{e} ({email_provenance[e][0]} @ {email_provenance[e][1]})"
+        for e in emails[:4] if e in email_provenance
+    )
     updates = {
-        "emails": join_list(split_list(lead.get("emails", "")) + emails),
+        "emails": join_list(emails + split_list(lead.get("emails", ""))),
+        "email_source": source_summary or lead.get("email_source", ""),
         "phones": join_list(dedupe_phones(phones[:5] + split_list(lead.get("phones", "")))),
         "whatsapp": join_list(split_list(lead.get("whatsapp", "")) + wa[:3]),
-        "contact_page": lead.get("contact_page") or contact_page,
+        "contact_page": lead.get("contact_page") or contact_page or first_src_page,
     }
     for k, vals in socials.items():
         if vals and not lead.get(k):
@@ -352,7 +428,8 @@ def enrich_one(lead: dict, max_pages: int, timeout: float, max_chars: int) -> tu
     if emails:
         updates["verified"] = "site"  # found on their own website (not guessed)
     header = (f"# {lead.get('company') or site_domain}\n# website: {start}\n# title: {title}\n"
-              f"# description: {desc}\n# emails: {updates['emails']}\n# phones: {updates['phones']}\n"
+              f"# description: {desc}\n# emails: {updates['emails']}\n"
+              f"# email_sources: {updates['email_source']}\n# phones: {updates['phones']}\n"
               f"# fetched: {now()} pages={len(visited)}\n")
     return updates, (header + "".join(snapshot))[: max_chars + 2000], ""
 

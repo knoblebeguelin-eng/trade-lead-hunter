@@ -119,6 +119,20 @@
   @media(max-width:900px){.plan-grid{grid-template-columns:1fr}}
   .plan-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid var(--line)}
   .plan-item:last-child{border-bottom:0}
+  /* Mail Send Center & Confirmation Modal */
+  .stpill{display:inline-flex;align-items:center;gap:5px;padding:4px 10px;border-radius:999px;font-size:12px;border:1px solid #344054;background:#1d2939;color:#e4e7ec;cursor:pointer;white-space:nowrap}
+  .stpill:hover{background:#344054}
+  .stpill .dot{width:8px;height:8px;border-radius:50%;display:inline-block}
+  .dot-ok{background:#12b76a}.dot-warn{background:#f79009}.dot-err{background:#f04438}.dot-muted{background:#98a2b3}
+  .mgroup{border:1px solid var(--line);border-radius:10px;background:#fff;margin-bottom:14px;overflow:hidden}
+  .mgroup .mghd{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 15px;font-weight:600;border-bottom:1px solid var(--line);flex-wrap:wrap}
+  .mg-pass .mghd{background:#ecfdf3;color:#027a48;border-bottom-color:#a6f4c5}
+  .mg-risky .mghd{background:#fffaeb;color:#b54708;border-bottom-color:#fedf89}
+  .mg-blocked .mghd{background:#fef3f2;color:#b42318;border-bottom-color:#fecdca}
+  .modal-mask{position:fixed;inset:0;background:rgba(16,24,40,.55);z-index:30;display:none;align-items:center;justify-content:center;padding:16px}
+  .modal-mask.open{display:flex}
+  .modal-card{background:#fff;border-radius:12px;max-width:640px;width:100%;max-height:90vh;overflow:auto;box-shadow:0 20px 50px rgba(0,0,0,.25);padding:20px 22px}
+  .modal-card h3{margin:0 0 12px;font-size:17px}
   a{color:var(--pri)}
 </style>
 </head>
@@ -127,15 +141,18 @@
   <h1>🎯 外贸猎客 · AI 获客工作台</h1>
   <select id="camp"></select>
   <button class="hbtn" id="newcamp">+ 新建项目</button>
-  <button class="hbtn" id="aibtn">🤖 AI 引擎</button>
+  <span class="stpill" id="st_smtp" title="点击配置与测试发件 (SMTP)"><span class="dot dot-muted"></span>发件：检测中</span>
+  <span class="stpill" id="st_imap" title="点击配置与测试收件 (IMAP)"><span class="dot dot-muted"></span>收件：检测中</span>
+  <span class="stpill" id="aibtn" title="点击配置与测试 AI 引擎"><span class="dot dot-muted"></span>AI：检测中</span>
   <button class="hbtn" id="dirbtn">📁 数据目录</button>
-  <button class="hbtn" id="copyai">📋 命令行/外部AI指令</button>
+  <button class="hbtn" id="copyai">📋 外部AI指令</button>
   <span class="root" id="root" title="点击管理统一数据目录"></span>
 </header>
 <nav id="tabs">
   <button data-t="overview" class="on">🚀 AI 工作台</button>
   <button data-t="leads">客户管理</button>
   <button data-t="drafts">开发信与回复草稿</button>
+  <button data-t="mail">📮 邮件发送</button>
   <button data-t="inbox">收件箱与意向</button>
   <button data-t="log">发送记录</button>
   <button data-t="supp">退订名单</button>
@@ -147,6 +164,7 @@
   <div id="view"></div>
 </main>
 <aside class="drawer" id="drawer"><div class="hd"><h2 id="dtitle"></h2><div id="dacts" style="display:flex;gap:6px"></div><button class="btn" id="dclose">关闭</button></div><div class="bd" id="dbody"></div></aside>
+<div class="modal-mask" id="confirm_modal"><div class="modal-card" id="confirm_body"></div></div>
 <div class="toast" id="toast"></div>
 
 <script>
@@ -173,7 +191,12 @@ const MSG_CN = [
   [/^lead_id '(.*)' not found in leads.csv$/, "客户库里找不到 lead_id：$1"],
   [/^lead status is '(.*)'$/, (m,s)=>`客户状态为“${ST[s]||s}”，受保护不发送`],
   [/^lead is paused pending review \((.*)\)$/, "客户已暂停联系待人工核对（$1）"],
+  [/^lead '(.*)' has unrecognized status '(.*)' \(paused until reviewed\)$/, "关联客户 $1 状态“$2”无法识别，已暂停进入联系队列"],
   [/^lead has unrecognized status '(.*)' \(paused until reviewed\)$/, "客户状态“$1”无法识别，已暂停进入联系队列，请先核实修改"],
+  [/^contact explicitly declined further outreach \(not_interested\): (.*)$/, "该联系人已明确拒绝后续开发信（无意向）：$1"],
+  [/^lead '(.*)' is marked 'sent' without local send log.*$/, "客户 $1 已标记为“已发送”但缺少本地发送日志（已转入待核实，不再发首封）"],
+  [/^previous delivery to (.*) is pending manual verification \(待核实\).*$/, "上次发往 $1 的邮件结果不明处于“待核实”状态（严禁自动重发，请先核实）"],
+  [/^another draft in this batch is already addressed to (.*)$/, "本批次中已有另一封草稿发给同一收件人：$1"],
   [/^demo project is preview-only.*$/, "虚构示例项目仅允许本地预览，禁止实际发信"],
   [/^demo placeholder domain \(\.example\): (.*)$/, "示例占位域名（.example，不可实际投递）：$1"],
   [/^manual reply draft missing 'reply_to_id'.*$/, "人工回复草稿缺少关联的收件箱原信编号 (reply_to_id)"],
@@ -195,6 +218,7 @@ const MSG_CN = [
 const cn = msg => { for(const [re,rep] of MSG_CN){ if(re.test(msg)) return msg.replace(re, rep) } return msg };
 
 let META=null, CAMP="", LEADS=[], TAB="overview", LEAD_MODE="table", SORT={k:"score",d:-1}, SELECTED=new Set(), TASK_TIMER=null, LAST_RUNNING_TID="";
+let WB_INPUT_CACHE={}, MAIL_SUBTAB="cold", MAIL_SELECTED=new Set(), MAIL_RISK_ACK=new Set(), MAIL_JOB_TIMER=null, CURRENT_CONFIRM_TOKEN="", LAST_MAIL_STATUSES=null;
 const $ = s => document.querySelector(s);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const safeUrl = u => /^https?:\/\//i.test(u||"") ? esc(u) : "";
@@ -224,29 +248,68 @@ async function api(path, body){
 const q = p => `${p}${p.includes("?")?"&":"?"}c=${encodeURIComponent(CAMP)}`;
 const campPath = () => META ? (META.root.replace(/[\\/]+$/,"") + (META.root.includes("\\")?"\\":"/") + (CAMP||"<项目名>")) : "";
 
-function updateAiHeaderBadge(){
-  const btn = $("#aibtn");
-  if(!btn || !META || !META.ai_engine) return;
-  const act = META.ai_engine.active || {};
-  btn.textContent = act.ready ? `🟢 AI 引擎：${act.label}` : "🟡 配置 AI 引擎";
-  btn.title = act.label || "点击配置后台 AI 助手或 API Key";
+function _dotClassForState(st){
+  if(st==="ready") return "dot-ok";
+  if(st==="untested") return "dot-warn";
+  if(st==="unconfigured") return "dot-muted";
+  return "dot-err";
 }
+
+function updateThreeHeaderBadges(mailStatuses){
+  if(mailStatuses) LAST_MAIL_STATUSES = mailStatuses;
+  // 1) Independent AI Engine badge
+  const aiBtn = $("#aibtn");
+  if(aiBtn && META && META.ai_engine){
+    const act = META.ai_engine.active || {};
+    const st = act.state || (act.ready ? "ready" : (act.configured ? "untested" : "unconfigured"));
+    const lbl = act.status_label || (st==="ready"?"已就绪":(st==="untested"?"待测试":"未配置"));
+    aiBtn.innerHTML = `<span class="dot ${_dotClassForState(st)}"></span>AI：${esc(lbl)}`;
+    aiBtn.title = (act.error_detail || act.label || "点击配置与测试 AI 引擎");
+  }
+  // 2) Independent SMTP & IMAP badges
+  const smtpEl = $("#st_smtp"), imapEl = $("#st_imap");
+  const ms = LAST_MAIL_STATUSES || {};
+  if(smtpEl){
+    const s = ms.smtp || {state:"unconfigured", status_label: CAMP ? "未配置" : "未选项目"};
+    smtpEl.innerHTML = `<span class="dot ${_dotClassForState(s.state)}"></span>发件：${esc(s.status_label||"未配置")}`;
+    smtpEl.title = s.error || s.next_step || "点击绑定与测试发件 (SMTP)";
+  }
+  if(imapEl){
+    const im = ms.imap || {state:"unconfigured", status_label: CAMP ? "未配置" : "未选项目"};
+    imapEl.innerHTML = `<span class="dot ${_dotClassForState(im.state)}"></span>收件：${esc(im.status_label||"未配置")}`;
+    imapEl.title = im.error || im.next_step || "点击绑定与测试收件 (IMAP)";
+  }
+}
+const updateAiHeaderBadge = () => updateThreeHeaderBadges();
 
 async function init(selectCamp){
   META = await api("/api/meta");
-  updateAiHeaderBadge();
+  updateThreeHeaderBadges();
   $("#root").textContent = "统一数据目录：" + META.root;
   $("#root").onclick = openDataDirDrawer;
   $("#dirbtn").onclick = openDataDirDrawer;
   $("#newcamp").onclick = openNewCampaignModal;
   $("#aibtn").onclick = openAiSettingsDrawer;
+  $("#st_smtp").onclick = ()=> CAMP ? openMailAccountDrawer() : toast("请先创建或选择一个获客项目");
+  $("#st_imap").onclick = ()=> CAMP ? openMailAccountDrawer() : toast("请先创建或选择一个获客项目");
   $("#copyai").onclick = openAiPromptDrawer;
 
   const sel = $("#camp");
-  document.querySelectorAll("#tabs button").forEach(b=>b.onclick=()=>{TAB=b.dataset.t;document.querySelectorAll("#tabs button").forEach(x=>x.classList.toggle("on",x===b));render()});
+  document.querySelectorAll("#tabs button").forEach(b=>b.onclick=()=>{
+    const nextTab = b.dataset.t;
+    if(nextTab==="mail" && TAB!=="mail"){
+      // 首次进入邮件发送页时不勾选任何草稿
+      MAIL_SELECTED.clear();
+    }
+    TAB=nextTab;
+    document.querySelectorAll("#tabs button").forEach(x=>x.classList.toggle("on",x===b));
+    render();
+  });
 
   if(!META.campaigns.length){
     CAMP = "";
+    LAST_MAIL_STATUSES = null;
+    updateThreeHeaderBadges();
     sel.innerHTML = "<option>（暂无项目）</option>";
     renderBanners();
     $("#task_area").innerHTML = "";
@@ -257,7 +320,10 @@ async function init(selectCamp){
   const saved = selectCamp || localStorage.getItem("tlh_camp");
   CAMP = META.campaigns.includes(saved) ? saved : META.campaigns[0];
   sel.value = CAMP;
-  sel.onchange = () => {CAMP = sel.value; SELECTED.clear(); localStorage.setItem("tlh_camp", CAMP); pollTasks(true); render()};
+  sel.onchange = () => {
+    CAMP = sel.value; SELECTED.clear(); MAIL_SELECTED.clear(); MAIL_RISK_ACK.clear();
+    localStorage.setItem("tlh_camp", CAMP); pollTasks(true); render();
+  };
   pollTasks(true);
   render();
 }
@@ -334,18 +400,20 @@ async function handleLegacyImport(sourcePath){
 
 function renderEmptyWelcome(){
   const eng = (META && META.ai_engine && META.ai_engine.active) || {};
+  const wc = WB_INPUT_CACHE["__welcome__"] || {};
+  const aiCls = eng.state==="ready" ? "b-ok" : (eng.state==="untested"||eng.state==="unconfigured" ? "b-warn" : "b-err");
   $("#view").innerHTML = `
     <div class="panel" style="max-width:960px;margin:14px auto;padding:24px">
       <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
         <h2 style="margin:0">👋 欢迎使用外贸猎客 · 一站式 AI 外贸获客工作台</h2>
-        <span class="badge ${eng.ready?'b-ok':'b-warn'}" style="cursor:pointer" id="w_aibadge">${eng.ready?('🟢 后台 AI 已就绪：'+esc(eng.label)):'🟡 点击配置 AI 引擎（支持本机 CLI 或 API Key）'}</span>
+        <span class="badge ${aiCls}" style="cursor:pointer" id="w_aibadge">AI 引擎状态：${esc(eng.status_label||'未配置')}（${esc(eng.label||'点击配置')}）</span>
       </div>
       <p class="muted" style="margin:8px 0 16px">无需敲命令行！在下方输入<b>您的出口产品</b>和<b>目标国家</b>，点击<b>「开始寻找客户」</b>即可自动建立项目、多语种联网搜寻海外批发商/进口商、提取官网邮箱并检测域名收信配置。</p>
       <div class="wb-hero" style="margin-bottom:18px">
         <div class="wb-form">
-          <div class="wb-field"><label>📦 产品名称与规格卖点</label><input id="w_prod" placeholder="例如：商用 UGR<19 防眩光 LED 面板灯，CE/ENEC 认证"></div>
-          <div class="wb-field"><label>🌍 目标国家 / 市场</label><input id="w_country" list="country_presets" placeholder="例如：德国 / Germany / 波兰 / 阿联酋"></div>
-          <div class="wb-field"><label>🏢 目标买家类型</label><input id="w_btype" value="进口商、批发商、区域分销商"></div>
+          <div class="wb-field"><label>📦 产品名称与规格卖点</label><input id="w_prod" value="${esc(wc.product||"")}" placeholder="例如：商用 UGR<19 防眩光 LED 面板灯，CE/ENEC 认证"></div>
+          <div class="wb-field"><label>🌍 目标国家 / 市场</label><input id="w_country" list="country_presets" value="${esc(wc.country||"")}" placeholder="例如：德国 / Germany / 波兰 / 阿联酋"></div>
+          <div class="wb-field"><label>🏢 目标买家类型</label><input id="w_btype" value="${esc(wc.buyer_types||"进口商、批发商、区域分销商")}"></div>
           <div class="wb-field"><label>数量</label><select id="w_max"><option value="10">10 家</option><option value="15" selected>15 家</option><option value="25">25 家</option><option value="40">40 家</option></select></div>
           <div><button class="btn pri" id="w_go" style="padding:8px 18px;font-weight:600">🔍 开始寻找客户</button></div>
         </div>
@@ -373,8 +441,14 @@ function renderEmptyWelcome(){
     await init(r.name);
   };
   $("#w_dir").onclick = openDataDirDrawer;
+  ["w_prod","w_country","w_btype"].forEach(id=>{
+    const el=$("#"+id); if(el) el.addEventListener("input", ()=>{
+      WB_INPUT_CACHE["__welcome__"] = {product:$("#w_prod").value, country:$("#w_country").value, buyer_types:$("#w_btype").value};
+    });
+  });
   $("#w_go").onclick = async()=>{
     const product = $("#w_prod").value.trim(), country = $("#w_country").value.trim();
+    WB_INPUT_CACHE["__welcome__"] = {product, country, buyer_types:$("#w_btype").value.trim()};
     if(!product || !country) return toast("请填写“产品名称”和“目标国家”");
     const b = $("#w_go"); b.disabled = true; b.textContent = "正在创建项目并启动搜客…";
     try{
@@ -388,22 +462,27 @@ function renderEmptyWelcome(){
   };
 }
 
-// ---------- AI 引擎配置抽屉（本机 CLI + API Key 双模式） ----------
+// ---------- AI 引擎配置抽屉（本机 CLI + API Key 双模式 + 本机凭据管理器） ----------
 async function openAiSettingsDrawer(){
   const info = await api("/api/ai/settings");
   META.ai_engine = info;
-  updateAiHeaderBadge();
+  updateThreeHeaderBadges();
   const s = info.settings || {};
   const act = info.active || {};
   const clis = info.cli_agents || [];
   const presets = info.provider_presets || {};
+  const stBadgeCls = act.state==="ready" ? "b-ok" : (act.state==="untested"||act.state==="unconfigured" ? "b-warn" : "b-err");
   openDrawer("⚙️ 后台 AI 引擎设置（本机 AI 助手 + API Key 双模式）", `
-    <div class="${act.ready?'legacybar':'note'}" style="margin-bottom:14px">
-      <span>当前生效引擎：<b>${esc(act.label)}</b></span>
+    <div class="${act.state==='ready'?'legacybar':(act.error_kind?'errbox':'note')}" style="margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+      <div>
+        <div>当前引擎：<b>${esc(act.label)}</b> <span class="badge ${stBadgeCls}" style="margin-left:6px">${esc(act.status_label||'未配置')}</span></div>
+        ${act.error_detail?`<div class="small" style="margin-top:4px">${esc(act.error_detail)}</div>`
+          :(act.state==="untested"?`<div class="small muted" style="margin-top:4px">已检测到程序或凭据配置，请点击右侧“测试 AI 连接”确认登录与权限后再开始执行任务。</div>`:"")}
+      </div>
       <button class="btn pri" id="ai_ping">🔌 测试 AI 连接</button>
     </div>
     <div id="ai_ping_res"></div>
-    <h3>1. 选择调用模式</h3>
+    <h3>1. 选择调用模式（自动记住您的选择）</h3>
     <div class="edit">
       <b>运行模式</b>
       <select id="ai_mode">
@@ -414,10 +493,10 @@ async function openAiSettingsDrawer(){
       <b>本机 AI 助手</b>
       <select id="ai_cli">
         <option value="auto" ${s.cli_agent==="auto"?"selected":""}>自动选择已安装的 CLI 助手</option>
-        ${clis.map(c=>`<option value="${esc(c.id)}" ${s.cli_agent===c.id?"selected":""}>${esc(c.label)} — ${c.available?"✓ 已检测到 ("+esc(c.path)+")":"未安装"}</option>`).join("")}
+        ${clis.map(c=>`<option value="${esc(c.id)}" ${s.cli_agent===c.id?"selected":""}>${esc(c.label)} — ${c.available?"✓ 已检测到程序（连接测试后就绪）":"未安装"}</option>`).join("")}
       </select>
     </div>
-    <h3>2. 大模型 API Key 配置 <span class="muted small" style="font-weight:400">（适合未安装编程工具的普通外贸电脑）</span></h3>
+    <h3>2. 大模型 API Key 配置 <span class="muted small" style="font-weight:400">（凭据由本机凭据管理器加密保存）</span></h3>
     <div class="edit">
       <b>服务商预设</b>
       <select id="ai_prov">
@@ -427,15 +506,17 @@ async function openAiSettingsDrawer(){
       <input id="ai_base" value="${esc(s.api_base_url||"")}" placeholder="例如 https://api.deepseek.com/v1">
       <b>模型名称</b>
       <input id="ai_model" value="${esc(s.api_model||"")}" placeholder="例如 deepseek-chat / gpt-4o-mini / gemini-2.5-flash">
-      <b>API Key</b>
-      <input id="ai_key" type="password" value="${esc(s.api_key_masked||"")}" placeholder="粘贴您的 API Key（仅保存在本机 ~/.trade-lead-hunter/config.json）">
+      <b>密钥状态</b>
+      <div>${s.has_api_key?'<span class="badge b-ok">🔒 已配置（安全存储于本机凭据管理器，页面不回显明文）</span>':'<span class="badge b-muted">未配置</span>'}</div>
+      <b>更新 API Key</b>
+      <input id="ai_key" type="password" value="" autocomplete="new-password" placeholder="${s.has_api_key?'已配置（留空保持原密钥不变，输入新值可替换）':'粘贴您的 API Key（存入本机凭据管理器）'}">
       <span></span>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         <button class="btn pri" id="ai_save">💾 保存 AI 引擎设置</button>
         ${s.has_api_key?`<button class="btn danger" id="ai_clr">清除已保存的 API Key</button>`:""}
       </div>
     </div>
-    <p class="muted small">安全说明：本机 CLI 调用仅以纯文本与网页搜索只读模式运行，不开启文件越权写入；所有入库、退订黑名单校验与草稿生成均由本面板安全管控，面板绝不自动群发邮件。</p>`);
+    <p class="muted small">安全说明：API Key 与邮箱授权码均保存在操作系统原生凭据管理器中，绝不写入日志、导出文件、报错提示或 AI 提示词。</p>`);
 
   $("#ai_prov").onchange = ()=>{
     const p = presets[$("#ai_prov").value];
@@ -449,10 +530,11 @@ async function openAiSettingsDrawer(){
       api_base_url: $("#ai_base").value.trim(),
       api_model: $("#ai_model").value.trim(),
       api_key: clearKey ? "" : $("#ai_key").value.trim(),
+      clear_api_key: !!clearKey,
     };
     const updated = await api("/api/ai/settings", body);
     META.ai_engine = updated;
-    updateAiHeaderBadge();
+    updateThreeHeaderBadges();
     return updated;
   };
   $("#ai_save").onclick = async()=>{
@@ -460,7 +542,7 @@ async function openAiSettingsDrawer(){
     catch(e){ toast(e.message) }
   };
   if($("#ai_clr")) $("#ai_clr").onclick = async()=>{
-    await saveNow(true); toast("已清除保存的 API Key"); openAiSettingsDrawer();
+    await saveNow(true); toast("已从本机凭据管理器清除 API Key"); openAiSettingsDrawer();
   };
   $("#ai_ping").onclick = async()=>{
     const b = $("#ai_ping"); b.disabled = true; b.textContent = "正在测试连接…";
@@ -468,9 +550,14 @@ async function openAiSettingsDrawer(){
     try{
       await saveNow(false);
       const r = await api("/api/ai/test", {});
-      $("#ai_ping_res").innerHTML = `<div class="legacybar" style="background:var(--ok-bg);border-color:#a6f4c5;color:#027a48">✓ 连接成功！引擎：<b>${esc(r.engine)}</b>（响应耗时 ${r.elapsed_sec}s）— ${esc(r.reply)}</div>`;
+      META.ai_engine = await api("/api/ai/settings");
+      updateThreeHeaderBadges();
+      $("#ai_ping_res").innerHTML = `<div class="legacybar" style="background:var(--ok-bg);border-color:#a6f4c5;color:#027a48">✓ 连接测试通过（状态：<b>已就绪</b>）！引擎：<b>${esc(r.engine)}</b>（耗时 ${r.elapsed_sec}s）— ${esc(r.reply)}</div>`;
     }catch(e){
-      $("#ai_ping_res").innerHTML = `<div class="errbox">✗ 连接测试未通过：${esc(e.message)}</div>`;
+      META.ai_engine = await api("/api/ai/settings").catch(()=>META.ai_engine);
+      updateThreeHeaderBadges();
+      const actErr = (META.ai_engine && META.ai_engine.active) || {};
+      $("#ai_ping_res").innerHTML = `<div class="errbox">✗ 连接测试未通过（状态：<b>${esc(actErr.status_label||'失败')}</b>）：${esc(e.message)}</div>`;
     }finally{
       b.disabled = false; b.textContent = "🔌 测试 AI 连接";
     }
@@ -510,7 +597,10 @@ async function pollTasks(forceRender=false){
         LAST_RUNNING_TID = "";
         drawTaskBox(latest, false);
         if(latest.status === "done") toast(`✅ ${latest.title} 已完成！`);
-        else if(latest.status === "error") toast(`⚠️ ${latest.title} 中断：${latest.error}`, 4000);
+        else if(latest.status === "error"){
+          toast(`⚠️ ${latest.title} 中断：${latest.error}`, 4000);
+          api("/api/ai/settings").then(ai=>{ META.ai_engine=ai; updateThreeHeaderBadges(); }).catch(()=>{});
+        }
         await render(true);
       } else if(forceRender && latest.status === "error"){
         drawTaskBox(latest, false);
@@ -668,10 +758,11 @@ function openNewCampaignModal(){
 }
 
 async function render(keepDrawer=false){
+  clearTimeout(MAIL_JOB_TIMER);
   if(!keepDrawer) closeDrawer();
   renderBanners();
   if(!CAMP) return renderEmptyWelcome();
-  try{ await ({overview,leads:leadsView,drafts:draftsView,inbox:inboxView,log:logView,supp:suppView,profile:profileView})[TAB]() }
+  try{ await ({overview,leads:leadsView,drafts:draftsView,mail:mailView,inbox:inboxView,log:logView,supp:suppView,profile:profileView})[TAB]() }
   catch(e){ $("#view").innerHTML = `<div class="empty err">加载失败：${esc(e.message)}</div>` }
 }
 
@@ -740,9 +831,24 @@ function renderDailyPlanHtml(plan){
 }
 
 async function overview(){
+  // Capture any unsaved inputs currently typed in the DOM before re-rendering so errors/refreshes NEVER wipe user inputs!
+  if($("#wb_prod") && CAMP){
+    WB_INPUT_CACHE[CAMP] = {
+      product: $("#wb_prod").value,
+      country: $("#wb_country") ? $("#wb_country").value : "",
+      buyer_types: $("#wb_btype") ? $("#wb_btype").value : "进口商、批发商、区域分销商",
+      max_leads: $("#wb_max") ? $("#wb_max").value : "15",
+    };
+  }
   const s = await api(q("/api/stats"));
+  if(s.mail_statuses) updateThreeHeaderBadges(s.mail_statuses);
   const A = s.by_grade.A||0, B = s.by_grade.B||0;
   const pd = s.profile_defaults || {};
+  const cached = WB_INPUT_CACHE[CAMP] || {};
+  const valProd = cached.product !== undefined ? cached.product : (pd.product||"");
+  const valCtry = cached.country !== undefined ? cached.country : (pd.country||"");
+  const valBtype = cached.buyer_types !== undefined ? cached.buyer_types : "进口商、批发商、区域分销商";
+  const valMax = cached.max_leads || "15";
   const mapsOk = META && META.ai_engine && META.ai_engine.maps_available;
   $("#view").innerHTML = `
     <div class="wb-hero">
@@ -754,10 +860,10 @@ async function overview(){
         ${mapsOk?`<label class="small"><input type="checkbox" id="wb_maps"> 同时启用 Google 地图商家采集</label>`:""}
       </div>
       <div class="wb-form">
-        <div class="wb-field"><label>📦 产品名称与核心规格</label><input id="wb_prod" value="${esc(pd.product||"")}" placeholder="例如：商用 UGR<19 LED 面板灯，CE/ENEC，起订量300片"></div>
-        <div class="wb-field"><label>🌍 目标国家 / 市场</label><input id="wb_country" list="wb_countries" value="${esc(pd.country||"")}" placeholder="例如：德国 / Germany / 波兰 / 美国"></div>
-        <div class="wb-field"><label>🏢 目标买家类型</label><input id="wb_btype" value="进口商、批发商、区域分销商"></div>
-        <div class="wb-field"><label>本轮搜寻数量</label><select id="wb_max"><option value="10">10 家</option><option value="15" selected>15 家</option><option value="25">25 家</option><option value="40">40 家</option></select></div>
+        <div class="wb-field"><label>📦 产品名称与核心规格</label><input id="wb_prod" value="${esc(valProd)}" placeholder="例如：商用 UGR<19 LED 面板灯，CE/ENEC，起订量300片"></div>
+        <div class="wb-field"><label>🌍 目标国家 / 市场</label><input id="wb_country" list="wb_countries" value="${esc(valCtry)}" placeholder="例如：德国 / Germany / 波兰 / 美国"></div>
+        <div class="wb-field"><label>🏢 目标买家类型</label><input id="wb_btype" value="${esc(valBtype)}"></div>
+        <div class="wb-field"><label>本轮搜寻数量</label><select id="wb_max">${["10","15","25","40"].map(n=>`<option value="${n}" ${valMax===n?"selected":""}>${n} 家</option>`).join("")}</select></div>
         <div><button class="btn pri" id="wb_find" style="padding:7px 16px;font-weight:600">🔍 开始寻找客户</button></div>
       </div>
       <datalist id="wb_countries">
@@ -818,7 +924,19 @@ async function overview(){
       <div class="panel"><h3>国家 / 市场分布</h3>${bars(s.by_country, k=>k==="-"?"未知":esc(k))}</div>
     </div>`;
 
+  const syncWbCache = ()=>{
+    if(!CAMP) return;
+    WB_INPUT_CACHE[CAMP] = {
+      product: $("#wb_prod").value,
+      country: $("#wb_country").value,
+      buyer_types: $("#wb_btype").value,
+      max_leads: $("#wb_max").value,
+    };
+  };
+  ["wb_prod","wb_country","wb_btype","wb_max"].forEach(id=>{ const el=$("#"+id); if(el) el.addEventListener("input", syncWbCache) });
+
   $("#wb_find").onclick = ()=>{
+    syncWbCache();
     const product = $("#wb_prod").value.trim(), country = $("#wb_country").value.trim();
     if(!product || !country) return toast("请先输入“产品名称”和“目标国家”");
     startWorkbenchTask("find_leads", {
@@ -1153,7 +1271,10 @@ async function openLead(id){
   openDrawer(r.company||r.id, `
     ${blocked?`<div class="errbox">🚫 该客户当前为<b>“${esc(ST[r.status])}”</b>状态，受联系黑名单保护，系统已禁止向其生成或发送开发信。</div>`
       :(blockedAddrs.length?`<div class="note">⚠️ 该公司有多个联系人，其中以下具体邮箱受退订/退信黑名单限制（不会向其发信）：<code>${esc(blockedAddrs.join(", "))}</code></div>`:"")}
-    ${r._contact_hold?`<div class="note">⏸️ <b>已暂停联系待人工核对</b>：${esc(r._contact_hold)}。<br>核实无误后，在下方选择正确的“状态”并点击“保存修改”即可解除暂停。</div>`:""}
+    ${r._contact_hold?`<div class="note" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+      <div>⏸️ <b>已暂停联系待人工核对</b>（独立暂停字段保护，修改备注不会解除暂停）：${esc(r._contact_hold)}</div>
+      <button class="btn pri small" id="btn_resolve_hold">✅ 已核实无误，解除暂停限制</button>
+    </div>`:""}
     <div class="kv">${show.filter(k=>r[k]).map(k=>`<b>${FIELD_CN[k]||k}</b><div>${urlish.has(k)?link(r[k]):k==="source"?esc(SRC[r[k]]||r[k]):k==="verified"?esc(VER[r[k]]||r[k]):esc(r[k]).split(";").join("<br>")}</div>`).join("")}</div>
     <h3>基本资料与联系方式</h3>
     <div class="edit2">
@@ -1207,6 +1328,12 @@ async function openLead(id){
       await draftsView(); openDraft(res.name);
     }catch(e){ toast(e.message) }
   };
+  if($("#btn_resolve_hold")) $("#btn_resolve_hold").onclick = async()=>{
+    try{
+      const nr = await api(q("/api/lead"), {id:r.id, changes:{}, resolve_hold:true});
+      Object.assign(r, nr); drawLeadsStage(); openLead(r.id); toast("已解除该客户的暂停联系限制");
+    }catch(e){ toast(e.message) }
+  };
   $("#act_del").onclick = async()=>{
     if(!confirm(`确定删除客户“${r.company||r.id}”？`)) return;
     await api(q("/api/lead/batch"), {ids:[r.id], action:"delete"});
@@ -1228,7 +1355,10 @@ async function draftsView(){
   const replyOk = ds.filter(d=>d.kind==="reply" && !d.errors.length).length;
   const errCnt = ds.filter(d=>d.errors.length).length;
   $("#view").innerHTML = `
-    <div class="note"><b>队列隔离保护</b>：面板支持新建、修改与复制草稿，不直接群发。<b>批量开发信</b>使用 <code>send.py "${esc(campPath())}"</code> 预演/发送；<b>人工询盘回复</b>（<code>kind: reply</code>）不会混入批量开发信队列，可点开一键复制去外部邮箱发送，或用 <code>send.py "${esc(campPath())}" --replies</code> 单独发送。</div>
+    <div class="legacybar">
+      <span>📮 <b>草稿与邮件发送中心已打通</b>：批量开发信与人工询盘回复分队列独立管理；可前往<b>「邮件发送」</b>页按检查结果筛选、预览最终邮件、发测试邮件给自己并人工确认发送，同时保留一键复制到外部邮箱。</span>
+      <button class="btn pri" id="goto_mail_center">👉 前往邮件发送中心</button>
+    </div>
     <div class="toolbar">
       <button class="btn pri" id="ai_gen_drafts">✉️ 生成开发信（AI 批量定制）</button>
       <button class="btn" id="new_draft">+ 手动新建草稿</button>
@@ -1241,6 +1371,11 @@ async function draftsView(){
       <td class="small">${d.errors.map(e=>`<div class="err">✗ ${esc(cn(e))}</div>`).join("")}${d.warnings.map(w=>`<div class="warn">! ${esc(cn(w))}</div>`).join("")}${!d.errors.length&&!d.warnings.length?'<span class="ok">✓ 通过</span>':""}</td></tr>`).join("")
       || '<tr><td colspan="5" class="empty">还没有草稿。可在“客户管理”或“收件箱与意向”点开记录生成，或让 AI 批量撰写。</td></tr>'}
     </tbody></table></div>`;
+  $("#goto_mail_center").onclick = ()=>{
+    MAIL_SELECTED.clear();
+    TAB="mail"; document.querySelectorAll("#tabs button").forEach(x=>x.classList.toggle("on",x.dataset.t==="mail"));
+    render();
+  };
   $("#ai_gen_drafts").onclick = ()=>startWorkbenchTask("generate_drafts", {});
   $("#new_draft").onclick = async()=>{
     const res = await api(q("/api/draft/create"), {kind:"cold", to:"", subject:"", body:"Hi team,\n\n\n\nBest regards,\n"});
@@ -1269,7 +1404,8 @@ async function openDraft(name){
     <textarea class="draft" id="dtext">${esc(d.content)}</textarea>
     <div class="toolbar" style="margin-top:10px">
       <button class="btn pri" id="dsave">💾 保存并重新检查</button>
-      <button class="btn" id="dcopy">📋 复制回复内容（前往外部邮箱发送）</button>
+      <button class="btn" id="dcopy">📋 复制到外部邮箱发送</button>
+      <button class="btn" id="dmark_ext">✓ 标记为已在外部发送</button>
       <span style="flex:1"></span>
       <button class="btn danger" id="ddel">删除草稿</button>
     </div>`);
@@ -1278,7 +1414,635 @@ async function openDraft(name){
     const cur = extractDraftParts($("#dtext").value);
     copyText(`收件人: ${cur.meta.to||""}\n主题: ${cur.meta.subject||""}\n\n${cur.body}`, "已复制收件人、主题与正文，可直接粘贴到企业邮箱发送");
   };
+  $("#dmark_ext").onclick = async()=>{
+    if(!confirm(`确认这封邮件已在外部邮箱手动发送？确认后将退出待发队列并记录到发送历史。`)) return;
+    try{
+      await api(q("/api/mail/mark_external"), {name});
+      toast("已标记为外部手动发送，已移出待发队列"); closeDrawer(); draftsView();
+    }catch(e){ toast(e.message) }
+  };
   $("#ddel").onclick = async()=>{ if(!confirm("确定删除这封草稿？（会移到 drafts/deleted/，可恢复）")) return; try{ await api(q("/api/draft/delete"),{name}); toast("已删除"); closeDrawer(); draftsView() }catch(e){ toast(e.message) } };
+}
+
+// ---------- 📮 邮件发送中心（三级分组检查、预览试发、人工确认、定时暂停恢复、凭据保护） ----------
+function _statusBadgeHtml(st, lbl){
+  const cls = st==="ready" ? "b-ok" : ((st==="untested"||st==="unconfigured") ? "b-warn" : "b-err");
+  return `<span class="badge ${cls}">${esc(lbl||st)}</span>`;
+}
+
+function _outcomeBadgeHtml(outcome, label){
+  const cls = (outcome==="server_accepted"||outcome==="sent_external") ? "b-ok"
+    : (outcome==="uncertain"||outcome==="skipped_quota"||outcome==="blocked_pre_send" ? "b-warn"
+    : (outcome==="failed" ? "b-err" : "b-info"));
+  return `<span class="badge ${cls}">${esc(label||outcome)}</span>`;
+}
+
+async function mailView(){
+  clearTimeout(MAIL_JOB_TIMER);
+  const ov = await api(q("/api/mail/overview"));
+  updateThreeHeaderBadges(ov.statuses);
+  const st = ov.statuses || {};
+  const acct = ov.account || {};
+  const job = ov.active_job;
+  const curQ = MAIL_SUBTAB==="reply" ? ov.reply_queue : ov.cold_queue;
+  const qNames = new Set((curQ.items||[]).filter(x=>x.selectable).map(x=>x.name));
+  // Prune any selected names no longer selectable in the active queue
+  [...MAIL_SELECTED].forEach(nm=>{ if(!qNames.has(nm)) MAIL_SELECTED.delete(nm) });
+  [...MAIL_RISK_ACK].forEach(nm=>{ if(!qNames.has(nm)) MAIL_RISK_ACK.delete(nm) });
+
+  const passItems = (curQ.items||[]).filter(x=>x.group==="pass");
+  const riskyItems = (curQ.items||[]).filter(x=>x.group==="risky");
+  const blockedItems = (curQ.items||[]).filter(x=>x.group==="blocked");
+  const isDemo = (META.demo_campaigns||[]).includes(CAMP);
+
+  const jobHtml = job ? `<div class="panel" style="border-color:${job.status==='missed_schedule'?'#f79009':'#2e90fa'};background:${job.status==='missed_schedule'?'#fffaeb':'#f5faff'}">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+      <div>
+        <b>${job.status==="missed_schedule"?"⏰ 定时任务已错过原定发送时间（需您确认）"
+            :(job.status==="scheduled"?`🕒 定时等待中（原定 ${esc(job.scheduled_at)} · ${esc(job.timezone||"")}）`
+            :(job.status==="paused"?"⏸️ 发送任务已暂停":"🚀 正在逐封投递邮件..."))}</b>
+        <span class="tag" style="margin-left:6px">服务器已接收 ${job.sent_count||0} / 共 ${job.total||0} 封</span>
+        ${job.failed_count?`<span class="badge b-err" style="margin-left:4px">失败 ${job.failed_count}</span>`:""}
+        ${job.uncertain_count?`<span class="badge b-warn" style="margin-left:4px">待核实 ${job.uncertain_count}</span>`:""}
+        ${job.skipped_count?`<span class="badge b-muted" style="margin-left:4px">拦截/未发 ${job.skipped_count}</span>`:""}
+        <div class="small muted" style="margin-top:4px">${esc(job.status_note||"")}</div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        ${job.status==="missed_schedule"?`<button class="btn pri" data-jact="confirm_missed" data-jid="${esc(job.job_id)}">✅ 确认立即发送余下邮件</button>`:""}
+        ${(job.status==="running"||job.status==="scheduled")?`<button class="btn" data-jact="pause" data-jid="${esc(job.job_id)}">⏸️ 暂停（不启动下一封）</button>`:""}
+        ${job.status==="paused"?`<button class="btn pri" data-jact="resume" data-jid="${esc(job.job_id)}">▶️ 继续发送</button>`:""}
+        <button class="btn danger" data-jact="cancel" data-jid="${esc(job.job_id)}">⏹️ 取消余下任务</button>
+      </div>
+    </div>
+  </div>` : "";
+
+  const renderGroupRows = (list, grp)=>{
+    if(!list.length) return `<div class="muted small" style="padding:12px 16px">当前分组为 0 封</div>`;
+    return `<table><thead><tr>
+      <th style="width:42px">选择</th>
+      <th>收件人 / 官网来源核对</th>
+      <th>邮件主题</th>
+      <th>检查详情与风险原因</th>
+      <th style="width:230px">操作</th>
+    </tr></thead><tbody>${list.map(it=>{
+      const riskAcked = MAIL_RISK_ACK.has(it.name);
+      const canCheck = grp==="pass" || (grp==="risky" && riskAcked);
+      const checked = canCheck && MAIL_SELECTED.has(it.name);
+      const reasonsHtml = grp==="pass"
+        ? `<span class="ok">✓ 检查通过</span><div class="muted small">预览时请核对官网原始邮箱与署名</div>`
+        : (grp==="risky"
+            ? it.warnings.map(w=>`<div class="warn">! ${esc(cn(w))}</div>`).join("") +
+              `<label class="small" style="display:inline-flex;align-items:center;gap:4px;margin-top:4px;cursor:pointer"><input type="checkbox" class="mc_rack" data-n="${esc(it.name)}" ${riskAcked?"checked":""}> 我已核实该地址风险，允许单独勾选</label>`
+            : it.errors.map(e=>`<div class="err">✗ ${esc(cn(e))}</div>`).join(""));
+      return `<tr>
+        <td><input type="checkbox" class="mc_chk" data-n="${esc(it.name)}" ${checked?"checked":""} ${(!canCheck||isDemo)?"disabled":""}></td>
+        <td>
+          <b>${esc(it.to||"(未填收件人)")}</b>
+          ${it.company?`<div class="small">${esc(it.company)}</div>`:""}
+          ${it.email_source?`<div class="small muted">官网来源：${esc(it.email_source)}</div>`
+            :(it.raw_site_emails?`<div class="small muted">客户库邮箱：${esc(it.raw_site_emails)}</div>`:"")}
+          ${it.contact_page?`<div class="small">${link(it.contact_page,"查看官网来源页")}</div>`:""}
+          ${it.reply_summary?`<div class="small ok">原询盘诉求：${esc(it.reply_summary)}</div>`:""}
+        </td>
+        <td><b>${esc(it.subject||"(无主题)")}</b><div class="small muted">${esc(it.name)} · ${it.words} 词</div></td>
+        <td class="small">${reasonsHtml}</td>
+        <td>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="btn small pri" data-mprev="${esc(it.name)}">${grp==="blocked"?"修改邮箱/重检":"预览与试发"}</button>
+            <button class="btn small" data-mcopy="${esc(it.name)}">复制</button>
+            ${!isDemo?`<button class="btn small" data-mext="${esc(it.name)}" title="已在外部邮箱手动发出后点此移出待发队列">标记外部已发</button>`:""}
+          </div>
+        </td>
+      </tr>`;
+    }).join("")}</tbody></table>`;
+  };
+
+  let bodyHtml = "";
+  if(MAIL_SUBTAB === "history"){
+    const hist = ov.history || [];
+    bodyHtml = `
+      ${ov.uncertain_count?`<div class="note">⚠️ 有 <b>${ov.uncertain_count}</b> 封邮件因投递途中连接中断处于<b>“待核实”</b>状态，系统已自动锁定禁止重发。请先检查发件邮箱“已发送”文件夹确认对方是否已收到，再在下方点击核实结果。</div>`:""}
+      <div class="tablewrap"><table><thead><tr><th>时间</th><th>收件人</th><th>主题 / 草稿</th><th>类型</th><th>处理结果</th><th>详情 / 人工核实操作</th></tr></thead><tbody>
+      ${hist.map(h=>`<tr>
+        <td class="small muted">${esc(h.timestamp)}</td>
+        <td><b>${esc(h.to)}</b>${h.intended_customer_to?`<div class="small muted">原草稿收件人：${esc(h.intended_customer_to)}</div>`:""}</td>
+        <td><b>${esc(h.subject)}</b><div class="small muted">${esc(h.draft)}</div></td>
+        <td class="small">${h.outcome==="test_sent"?'<span class="tag">本人试发 [TEST]</span>':(h.kind==="reply"?'<span class="badge b-info">人工询盘回复</span>':'<span class="tag">批量开发信</span>')}</td>
+        <td>${_outcomeBadgeHtml(h.outcome, h.outcome_label)}</td>
+        <td class="small">
+          ${h.error?`<div class="${h.outcome==='failed'?'err':'muted'}">${esc(h.error)}</div>`:""}
+          ${(h.outcome==="uncertain" && !h.resolved_at)?`<div style="display:flex;gap:6px;margin-top:4px">
+            <button class="btn small pri" data-ures="confirmed_sent" data-uid="${esc(h.item_id)}">✓ 核实已发出</button>
+            <button class="btn small" data-ures="confirmed_not_sent" data-uid="${esc(h.item_id)}">↺ 核实未发出（解锁重发）</button>
+          </div>`:""}
+        </td>
+      </tr>`).join("") || '<tr><td colspan="6" class="empty">暂无邮件发送与试发记录</td></tr>'}
+      </tbody></table></div>`;
+  } else {
+    bodyHtml = `
+      <div class="note" style="margin-bottom:12px">
+        ℹ️ <b>发送安全提示</b>：${esc(curQ.disclaimer)}
+        ${MAIL_SUBTAB==="reply"?"<br>💬 <b>人工询盘回复独立队列</b>：仅针对当前选中的客户来信逐封核对并回复，绝不与批量开发信混发。":""}
+      </div>
+      <div class="toolbar">
+        ${MAIL_SUBTAB==="cold"?`<button class="btn" id="mc_sel_pass" ${(!passItems.length||isDemo)?"disabled":""}>☑️ 全选检查通过的邮件（${passItems.length} 封）</button>`:""}
+        <button class="btn" id="mc_sel_clear" ${!MAIL_SELECTED.size?"disabled":""}>清空已选</button>
+        <span class="small">当前已勾选：<b id="mc_sel_cnt">${MAIL_SELECTED.size}</b> 封 ｜ 今日剩余额度：<b>${curQ.quota.remaining}</b> / ${curQ.quota.daily_cap} 封（单封间隔 ${curQ.quota.min_delay}–${curQ.quota.max_delay} 秒）</span>
+        <span style="flex:1"></span>
+        <button class="btn pri" id="mc_open_confirm" ${(!MAIL_SELECTED.size||isDemo)?"disabled":""}>🚀 准备发送已选邮件（${MAIL_SELECTED.size} 封）</button>
+      </div>
+
+      <div class="mgroup mg-pass">
+        <div class="mghd">
+          <span>🟢 检查通过（${passItems.length} 封）</span>
+          <span class="small" style="font-weight:400">允许逐封勾选或一键全选；预览时仍请核对官网原始邮箱与发件人署名</span>
+        </div>
+        ${renderGroupRows(passItems, "pass")}
+      </div>
+
+      <div class="mgroup mg-risky">
+        <div class="mghd">
+          <span>🟡 存在风险（${riskyItems.length} 封）</span>
+          <span class="small" style="font-weight:400">默认排除（不被“全选”选中）；展示具体风险原因，需您核实后单独确认才可勾选</span>
+        </div>
+        ${renderGroupRows(riskyItems, "risky")}
+      </div>
+
+      <div class="mgroup mg-blocked">
+        <div class="mghd">
+          <span>🔴 禁止发送（${blockedItems.length} 封）</span>
+          <span class="small" style="font-weight:400">禁止勾选；请点开修改邮箱或解决限制原因后重新检查</span>
+        </div>
+        ${renderGroupRows(blockedItems, "blocked")}
+      </div>`;
+  }
+
+  $("#view").innerHTML = `
+    <div class="panel" style="padding:13px 16px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+        <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
+          <div><b>发件 (SMTP)：</b>${_statusBadgeHtml(st.smtp.state, st.smtp.status_label)} ${acct.from_email?`<span class="small muted">${esc(acct.from_email)}</span>`:""}</div>
+          <div><b>收件 (IMAP)：</b>${_statusBadgeHtml(st.imap.state, st.imap.status_label)}</div>
+          <div><b>AI 引擎：</b>${_statusBadgeHtml(st.ai.state, st.ai.status_label)}</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn pri" id="mc_bind_btn">⚙️ 绑定邮箱与发信限额设置</button>
+        </div>
+      </div>
+      ${(st.smtp.error || st.imap.error || st.ai.error)?`<div class="small" style="margin-top:8px;display:flex;flex-direction:column;gap:3px">
+        ${st.smtp.error?`<div class="err">• 发件异常：${esc(st.smtp.error)} ${st.smtp.next_step?'（下一步：'+esc(st.smtp.next_step)+'）':''}</div>`:""}
+        ${st.imap.error?`<div class="err">• 收件异常：${esc(st.imap.error)} ${st.imap.next_step?'（下一步：'+esc(st.imap.next_step)+'）':''}</div>`:""}
+        ${st.ai.error?`<div class="err">• AI 异常：${esc(st.ai.error)}</div>`:""}
+      </div>`:""}
+    </div>
+    ${jobHtml}
+    <div class="toolbar">
+      <div class="segwrap">
+        <button data-msub="cold" class="${MAIL_SUBTAB==="cold"?"on":""}">✉️ 批量开发信待发（${ov.cold_queue.counts.total}）</button>
+        <button data-msub="reply" class="${MAIL_SUBTAB==="reply"?"on":""}">💬 人工询盘回复待发（${ov.reply_queue.counts.total}）</button>
+        <button data-msub="history" class="${MAIL_SUBTAB==="history"?"on":""}">📊 发送记录与回执（${(ov.history||[]).length}${ov.uncertain_count?` · 待核实 ${ov.uncertain_count}`:""}）</button>
+      </div>
+      <span class="muted small">本地时区：${esc((ov.timezone&&ov.timezone.display)||"本地时间")}</span>
+    </div>
+    ${bodyHtml}`;
+
+  $("#mc_bind_btn").onclick = openMailAccountDrawer;
+  document.querySelectorAll("button[data-msub]").forEach(b=>b.onclick=()=>{
+    if(MAIL_SUBTAB !== b.dataset.msub){
+      MAIL_SUBTAB = b.dataset.msub;
+      MAIL_SELECTED.clear();
+      mailView();
+    }
+  });
+
+  if($("#mc_sel_pass")) $("#mc_sel_pass").onclick = ()=>{
+    // 全选只选中“检查通过”的邮件，绝不勾选“存在风险”或“禁止发送”
+    MAIL_SELECTED.clear();
+    (curQ.select_all_pass_names||[]).forEach(nm=>MAIL_SELECTED.add(nm));
+    mailView();
+  };
+  if($("#mc_sel_clear")) $("#mc_sel_clear").onclick = ()=>{
+    MAIL_SELECTED.clear();
+    mailView();
+  };
+  if($("#mc_open_confirm")) $("#mc_open_confirm").onclick = ()=>openMailConfirmModal(MAIL_SUBTAB);
+
+  document.querySelectorAll(".mc_rack").forEach(cb=>cb.onchange=e=>{
+    const nm = cb.dataset.n;
+    if(e.target.checked){ MAIL_RISK_ACK.add(nm); }
+    else { MAIL_RISK_ACK.delete(nm); MAIL_SELECTED.delete(nm); }
+    mailView();
+  });
+  document.querySelectorAll(".mc_chk").forEach(cb=>cb.onchange=e=>{
+    const nm = cb.dataset.n;
+    if(MAIL_SUBTAB==="reply" && e.target.checked){
+      // 人工询盘回复每次仅勾选并确认当前 1 封来信
+      MAIL_SELECTED.clear();
+    }
+    if(e.target.checked) MAIL_SELECTED.add(nm); else MAIL_SELECTED.delete(nm);
+    mailView();
+  });
+
+  document.querySelectorAll("button[data-mprev]").forEach(b=>b.onclick=()=>openMailPreviewDrawer(b.dataset.mprev));
+  document.querySelectorAll("button[data-mcopy]").forEach(b=>b.onclick=async()=>{
+    try{
+      const p = await api(q(`/api/mail/preview?name=${encodeURIComponent(b.dataset.mcopy)}`));
+      copyText(`收件人: ${p.to}\n主题: ${p.subject}\n\n${p.rendered_body}`, "已复制完整邮件内容，可直接粘贴到外部企业邮箱发送");
+    }catch(e){ toast(e.message) }
+  });
+  document.querySelectorAll("button[data-mext]").forEach(b=>b.onclick=async()=>{
+    const nm = b.dataset.mext;
+    if(!confirm(`确认草稿 ${nm} 已在外部邮箱手动发送？确认后将退出待发队列并更新跟进状态。`)) return;
+    try{
+      await api(q("/api/mail/mark_external"), {name:nm});
+      MAIL_SELECTED.delete(nm);
+      toast("已标记为已在外部发送，已移出待发队列");
+      mailView();
+    }catch(e){ toast(e.message) }
+  });
+
+  document.querySelectorAll("button[data-jact]").forEach(b=>b.onclick=async()=>{
+    const act = b.dataset.jact, jid = b.dataset.jid;
+    if(act==="cancel" && !confirm("确认取消余下尚未发出的邮件任务？（已经发出的记录不会受影响）")) return;
+    try{
+      await api(q("/api/mail/job_control"), {job_id:jid, action:act});
+      toast(act==="pause"?"已暂停后续投递":(act==="cancel"?"已取消余下未发任务":"已恢复投递任务"));
+      mailView();
+    }catch(e){ toast(e.message) }
+  });
+
+  document.querySelectorAll("button[data-ures]").forEach(b=>b.onclick=async()=>{
+    const res = b.dataset.ures, uid = b.dataset.uid;
+    const msg = res==="confirmed_sent" ? "确认您已在发件箱核实该邮件已成功发出？（将归档草稿并标记已发送）" : "确认该邮件并未发出？（将解除防重发锁定，允许您重新确认发送）";
+    if(!confirm(msg)) return;
+    try{
+      await api(q("/api/mail/resolve_uncertain"), {item_id:uid, resolution:res});
+      toast("已完成人工核实状态更新");
+      mailView();
+    }catch(e){ toast(e.message) }
+  });
+
+  if(job && (job.status==="running" || job.status==="scheduled")){
+    MAIL_JOB_TIMER = setTimeout(()=>{ if(TAB==="mail") mailView(); }, 1000);
+  }
+}
+
+async function openMailAccountDrawer(){
+  const info = await api(q("/api/mail/account"));
+  updateThreeHeaderBadges(info.statuses);
+  const a = info.account || {};
+  const presets = info.presets || {};
+  const st = info.statuses || {};
+  const curPreset = presets[a.preset] || presets.custom || {};
+
+  openDrawer("⚙️ 绑定业务邮箱 · 发件/收件独立测试与发信进度控制", `
+    <div class="grid2" style="margin-bottom:12px">
+      <div class="card" style="padding:11px 14px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+          <div><b>📤 发件通道 (SMTP)</b> ${_statusBadgeHtml(st.smtp.state, st.smtp.status_label)}</div>
+          <button class="btn pri small" id="ma_test_smtp">测试发件 (SMTP)</button>
+        </div>
+        <div class="small muted" style="margin-top:6px" id="ma_smtp_msg">${esc(st.smtp.error || st.smtp.next_step || "")}</div>
+      </div>
+      <div class="card" style="padding:11px 14px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+          <div><b>📥 收件通道 (IMAP)</b> ${_statusBadgeHtml(st.imap.state, st.imap.status_label)}</div>
+          <button class="btn pri small" id="ma_test_imap">测试收件 (IMAP)</button>
+        </div>
+        <div class="small muted" style="margin-top:6px" id="ma_imap_msg">${esc(st.imap.error || st.imap.next_step || "")}</div>
+      </div>
+    </div>
+
+    <h3>1. 邮箱服务商预设与账号授权</h3>
+    <div class="note small" id="ma_guide">${esc(curPreset.guide||"")}</div>
+    <div class="edit2">
+      <b>邮箱预设</b>
+      <select id="ma_preset">
+        ${Object.entries(presets).map(([k,v])=>`<option value="${esc(k)}" ${a.preset===k?"selected":""}>${esc(v.label)}</option>`).join("")}
+      </select>
+      <b>发件邮箱地址</b><input id="ma_from_email" value="${esc(a.from_email||"")}" placeholder="如 sales@yourcompany.com">
+      <b>登录账号</b><input id="ma_user" value="${esc(a.user||"")}" placeholder="通常与发件邮箱相同">
+      <b>发件人显示名</b><input id="ma_from_name" value="${esc(a.from_name||"")}" placeholder="如 Alice Wang | Export Sales">
+    </div>
+    <div class="edit">
+      <b>凭据状态</b>
+      <div>${a.has_password?'<span class="badge b-ok">🔒 授权码已配置（安全保存于本机凭据管理器，不写入明文文件）</span>':'<span class="badge b-warn">未配置授权码</span>'}</div>
+      <b>客户端授权码</b>
+      <input id="ma_pw" type="password" value="" autocomplete="new-password" placeholder="${a.has_password?'已配置（留空保持不变，输入新授权码可更新）':'填写邮箱客户端授权码 / 应用专用密码'}">
+    </div>
+
+    <h3>2. 服务器参数（选预设可自动填充，支持自定义企业邮箱）</h3>
+    <div class="edit2">
+      <b>SMTP 地址</b><input id="ma_host" value="${esc(a.host||"")}" placeholder="smtp.exmail.qq.com">
+      <b>SMTP 端口</b><input id="ma_port" type="number" value="${a.port||465}">
+      <b>SMTP 加密</b>
+      <select id="ma_enc">
+        <option value="ssl" ${a.ssl?"selected":""}>SSL 加密（常用端口 465）</option>
+        <option value="starttls" ${(!a.ssl&&a.starttls)?"selected":""}>STARTTLS 加密（Outlook 常用端口 587）</option>
+        <option value="plain" ${(!a.ssl&&!a.starttls)?"selected":""}>无加密（仅本地测试服务器）</option>
+      </select>
+      <b>回复邮箱(可选)</b><input id="ma_reply_to" value="${esc(a.reply_to||"")}" placeholder="默认与发件邮箱一致">
+      <b>IMAP 地址</b><input id="ma_imap_host" value="${esc(a.imap_host||"")}" placeholder="imap.exmail.qq.com">
+      <b>IMAP 端口</b><input id="ma_imap_port" type="number" value="${a.imap_port||993}">
+    </div>
+
+    <h3>3. 每日安全上限、逐封间隔与默认签名</h3>
+    <div class="edit2">
+      <b>每天发送上限</b><input id="ma_cap" type="number" min="1" max="2000" value="${a.daily_cap||30}">
+      <b>最小间隔(秒)</b><input id="ma_min_d" type="number" min="0" max="3600" value="${a.min_delay??45}">
+      <b>最大间隔(秒)</b><input id="ma_max_d" type="number" min="0" max="3600" value="${a.max_delay??120}">
+      <span></span><span class="small muted">新邮箱建议每天 15–30 封，间隔 45–120 秒</span>
+    </div>
+    <div class="edit">
+      <b>默认发件签名</b><textarea id="ma_sig" rows="3" placeholder="例如：Alice Wang | Export Manager&#10;Shenzhen Lighting Co., Ltd. | Tel: +86 ...">${esc(a.signature||"")}</textarea>
+      <b>退订说明页脚</b><input id="ma_optout" value="${esc(a.optout_text||"")}">
+      <span></span>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn pri" id="ma_save">💾 保存邮箱与限额配置</button>
+        ${a.has_password?`<button class="btn danger" id="ma_clr_pw">清除本机保存的授权码</button>`:""}
+      </div>
+    </div>`);
+
+  $("#ma_preset").onchange = ()=>{
+    const p = presets[$("#ma_preset").value];
+    if(!p) return;
+    $("#ma_guide").textContent = p.guide || "";
+    if(p.id !== "custom"){
+      $("#ma_host").value = p.host;
+      $("#ma_port").value = p.port;
+      $("#ma_enc").value = p.ssl ? "ssl" : (p.starttls ? "starttls" : "plain");
+      $("#ma_imap_host").value = p.imap_host;
+      $("#ma_imap_port").value = p.imap_port;
+    }
+  };
+
+  const saveAccountNow = async(clearPw=false)=>{
+    const enc = $("#ma_enc").value;
+    const payload = {
+      preset: $("#ma_preset").value,
+      from_email: $("#ma_from_email").value.trim(),
+      user: $("#ma_user").value.trim() || $("#ma_from_email").value.trim(),
+      from_name: $("#ma_from_name").value.trim(),
+      password: clearPw ? "" : $("#ma_pw").value.trim(),
+      clear_password: !!clearPw,
+      host: $("#ma_host").value.trim(),
+      port: parseInt($("#ma_port").value, 10) || 465,
+      ssl: enc === "ssl",
+      starttls: enc === "starttls",
+      reply_to: $("#ma_reply_to").value.trim(),
+      imap_host: $("#ma_imap_host").value.trim(),
+      imap_port: parseInt($("#ma_imap_port").value, 10) || 993,
+      imap_ssl: (parseInt($("#ma_imap_port").value, 10) || 993) === 993,
+      daily_cap: parseInt($("#ma_cap").value, 10),
+      min_delay: parseFloat($("#ma_min_d").value),
+      max_delay: parseFloat($("#ma_max_d").value),
+      signature: $("#ma_sig").value,
+      optout_text: $("#ma_optout").value.trim(),
+    };
+    const res = await api(q("/api/mail/account"), payload);
+    updateThreeHeaderBadges(res.statuses);
+    return res;
+  };
+
+  $("#ma_save").onclick = async()=>{
+    try{
+      await saveAccountNow(false);
+      toast("邮箱与发信限额设置已保存（如更改了发件账号或签名，请重新测试连接）");
+      openMailAccountDrawer();
+      if(TAB==="mail") mailView();
+    }catch(e){ toast(e.message, 3800) }
+  };
+  if($("#ma_clr_pw")) $("#ma_clr_pw").onclick = async()=>{
+    await saveAccountNow(true);
+    toast("已从本机凭据管理器清除邮箱授权码");
+    openMailAccountDrawer();
+  };
+  $("#ma_test_smtp").onclick = async()=>{
+    const b = $("#ma_test_smtp"); b.disabled = true; b.textContent = "测试中…";
+    try{
+      await saveAccountNow(false);
+      const r = await api(q("/api/mail/test_smtp"), {});
+      updateThreeHeaderBadges(r.statuses);
+      if(r.ok){
+        toast("✅ 发件 (SMTP) 连接与登录测试成功");
+      } else {
+        toast("⚠️ 发件 (SMTP) 测试未通过，请查看原因与下一步指引", 3600);
+      }
+      openMailAccountDrawer();
+      if(TAB==="mail") mailView();
+    }catch(e){
+      $("#ma_smtp_msg").innerHTML = `<span class="err">${esc(e.message)}</span>`;
+      b.disabled = false; b.textContent = "测试发件 (SMTP)";
+    }
+  };
+  $("#ma_test_imap").onclick = async()=>{
+    const b = $("#ma_test_imap"); b.disabled = true; b.textContent = "测试中…";
+    try{
+      await saveAccountNow(false);
+      const r = await api(q("/api/mail/test_imap"), {});
+      updateThreeHeaderBadges(r.statuses);
+      if(r.ok){
+        toast("✅ 收件 (IMAP) 连接与收件箱测试成功");
+      } else {
+        toast("⚠️ 收件 (IMAP) 测试未通过，请查看原因与下一步指引", 3600);
+      }
+      openMailAccountDrawer();
+      if(TAB==="mail") mailView();
+    }catch(e){
+      $("#ma_imap_msg").innerHTML = `<span class="err">${esc(e.message)}</span>`;
+      b.disabled = false; b.textContent = "测试收件 (IMAP)";
+    }
+  };
+}
+
+async function openMailPreviewDrawer(name){
+  const p = await api(q(`/api/mail/preview?name=${encodeURIComponent(name)}`));
+  const chk = p.check || {};
+  const isDemo = (META.demo_campaigns||[]).includes(CAMP);
+  const grpCls = chk.group==="pass" ? "b-ok" : (chk.group==="risky" ? "b-warn" : "b-err");
+
+  openDrawer(`预览与试发 · ${name}`, `
+    <div class="panel" style="padding:11px 14px;background:#f9fafb">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <div>当前检查状态：<span class="badge ${grpCls}">${esc(chk.group_label||"")}</span></div>
+        <div class="small muted">普通预览、修改或关闭本窗口均不会向客户发信</div>
+      </div>
+      ${(chk.errors||[]).map(e=>`<div class="small err" style="margin-top:4px">✗ ${esc(cn(e))}</div>`).join("")}
+      ${(chk.warnings||[]).map(w=>`<div class="small warn" style="margin-top:4px">! ${esc(cn(w))}</div>`).join("")}
+      <div class="kv" style="margin:8px 0 0">
+        <b>客户公司</b><div>${esc(chk.company||chk.lead_id||"（未关联客户库）")}</div>
+        <b>官网原始邮箱</b><div><code>${esc(chk.raw_site_emails||"（无客户库记录，请人工核对收件地址）")}</code>${chk.email_source?` <span class="small muted">— 来源：${esc(chk.email_source)}</span>`:""}</div>
+        ${chk.contact_page?`<b>官网核对链接</b><div>${link(chk.contact_page)}</div>`:""}
+      </div>
+    </div>
+
+    ${p.original_reply?`<div class="panel" style="padding:10px 14px;border-color:#b2ddff">
+      <b>💬 关联买家原始来信（仅回复此封来信）：</b>
+      <div class="small muted">${esc(p.original_reply.from_email)} ｜ ${esc(p.original_reply.received_at)} ｜ 诉求：${esc(p.original_reply.summary)}</div>
+      <pre style="max-height:110px;margin:6px 0 0">${esc(p.original_reply.clean_body||p.original_reply.snippet||"")}</pre>
+    </div>`:""}
+
+    <h3>1. 修改收件人、主题、正文与发件人署名 <span class="muted small" style="font-weight:400">（修改后原发送确认自动失效，需重新确认）</span></h3>
+    <div class="edit">
+      <b>收件人 (To)</b><input id="mp_to" value="${esc(p.to)}">
+      <b>主题 (Subject)</b><input id="mp_subj" value="${esc(p.subject)}">
+      <b>邮件正文</b><textarea id="mp_body" class="draft" style="height:24vh">${esc(p.body)}</textarea>
+      <b>发件人签名</b><textarea id="mp_sig" rows="3" placeholder="留空则使用绑定邮箱中的默认签名">${esc(p.draft_signature || p.account_signature || "")}</textarea>
+      <span></span>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn pri" id="mp_save">💾 保存修改并重新检查</button>
+        <button class="btn" id="mp_test" ${isDemo?"disabled":""} title="仅发送到您本人绑定的发件邮箱，主题自动加 [TEST]，不改变客户状态">📨 发测试邮件给自己 ${p.owner_test_recipient?`(${esc(p.owner_test_recipient)})`:""}</button>
+        <button class="btn" id="mp_copy">📋 复制到外部邮箱</button>
+        ${!isDemo?`<button class="btn" id="mp_ext">✓ 标记为已在外部发送</button>`:""}
+      </div>
+    </div>
+    <div id="mp_test_res"></div>
+
+    <h3>2. 包含签名与退订说明的最终邮件预览</h3>
+    <div class="kv small" style="background:#f9fafb;padding:10px 12px;border:1px solid var(--line);border-radius:8px;margin-bottom:8px">
+      <b>From (发件人)</b><div>${esc(p.rendered_headers.From)}</div>
+      <b>To (收件人)</b><div>${esc(p.rendered_headers.To)}</div>
+      <b>Subject (主题)</b><div>${esc(p.rendered_headers.Subject)}</div>
+      ${p.rendered_headers["List-Unsubscribe"]?`<b>退订头信息</b><div><code>${esc(p.rendered_headers["List-Unsubscribe"])}</code></div>`:""}
+    </div>
+    <pre id="mp_final">${esc(p.rendered_body)}</pre>`);
+
+  const saveDraftEdits = async()=>{
+    const updated = await api(q("/api/mail/draft_update"), {
+      name,
+      to: $("#mp_to").value.trim(),
+      subject: $("#mp_subj").value.trim(),
+      body: $("#mp_body").value,
+      signature: $("#mp_sig").value,
+    });
+    return updated;
+  };
+
+  $("#mp_save").onclick = async()=>{
+    try{
+      await saveDraftEdits();
+      toast("草稿已更新并重新完成合规与域名检查");
+      await openMailPreviewDrawer(name);
+      if(TAB==="mail") mailView();
+    }catch(e){ toast(e.message) }
+  };
+  $("#mp_test").onclick = async()=>{
+    const b = $("#mp_test"); b.disabled = true; b.textContent = "正在发测试信给自己…";
+    $("#mp_test_res").innerHTML = "";
+    try{
+      await saveDraftEdits();
+      const r = await api(q("/api/mail/test_send"), {name});
+      $("#mp_test_res").innerHTML = `<div class="legacybar" style="background:var(--ok-bg);border-color:#a6f4c5;color:#027a48">✓ ${esc(r.note)}（主题：<code>${esc(r.subject)}</code>）</div>`;
+      toast(`测试邮件已寄往本人邮箱 ${r.sent_to}`);
+    }catch(e){
+      $("#mp_test_res").innerHTML = `<div class="errbox">✗ 测试发送失败：${esc(e.message)}</div>`;
+    }finally{
+      b.disabled = false;
+      b.textContent = `📨 发测试邮件给自己 ${p.owner_test_recipient?`(${p.owner_test_recipient})`:""}`;
+    }
+  };
+  $("#mp_copy").onclick = ()=>{
+    copyText(`收件人: ${$("#mp_to").value.trim()}\n主题: ${$("#mp_subj").value.trim()}\n\n${$("#mp_final").textContent}`, "已复制包含签名与退订说明的最终邮件");
+  };
+  if($("#mp_ext")) $("#mp_ext").onclick = async()=>{
+    if(!confirm("确认该邮件已在外部邮箱手动发出？确认后将退出待发队列并更新跟进状态。")) return;
+    try{
+      await api(q("/api/mail/mark_external"), {name});
+      MAIL_SELECTED.delete(name);
+      toast("已标记为已在外部发送");
+      closeDrawer();
+      if(TAB==="mail") mailView(); else draftsView();
+    }catch(e){ toast(e.message) }
+  };
+}
+
+function closeConfirmModal(cancelServerToken=true){
+  const mask = $("#confirm_modal");
+  if(mask) mask.classList.remove("open");
+  if(cancelServerToken && CURRENT_CONFIRM_TOKEN){
+    const tok = CURRENT_CONFIRM_TOKEN;
+    CURRENT_CONFIRM_TOKEN = "";
+    api(q("/api/mail/cancel_confirm"), {confirm_token:tok}).catch(()=>{});
+  }
+}
+
+async function openMailConfirmModal(kind){
+  if(!MAIL_SELECTED.size) return toast("请先勾选要发送的邮件");
+  let prep;
+  try{
+    prep = await api(q("/api/mail/prepare_confirm"), {
+      kind,
+      selected_names: [...MAIL_SELECTED],
+      risk_ack_names: [...MAIL_RISK_ACK],
+    });
+  }catch(e){
+    return toast(e.message, 4000);
+  }
+  CURRENT_CONFIRM_TOKEN = prep.confirm_token;
+  const estMin = Math.floor((prep.estimated_seconds||0)/60);
+  const estSec = (prep.estimated_seconds||0)%60;
+  const estStr = estMin > 0 ? `约 ${estMin} 分 ${estSec} 秒` : `约 ${estSec} 秒`;
+
+  $("#confirm_body").innerHTML = `
+    <h3>📨 最终人工确认发送</h3>
+    <p class="muted small" style="margin-top:-6px">请核对以下发件信息。点击“取消”或关闭此窗口均不会发出任何邮件。</p>
+    ${prep.quota_warning?`<div class="note">${esc(prep.quota_warning)}</div>`:""}
+    <div class="kv" style="background:#f9fafb;padding:12px 14px;border:1px solid var(--line);border-radius:8px">
+      <b>发件账号</b><div><b>${esc(prep.sender_account)}</b> <span class="muted small">(${esc(prep.smtp_host)})</span></div>
+      <b>本次已选数量</b><div><b style="color:var(--pri);font-size:16px">${prep.selected_count} 封</b>（${kind==="reply"?"人工询盘回复":"批量开发信"}）</div>
+      <b>未选/排除说明</b><div>${(prep.excluded_reasons||[]).length ? prep.excluded_reasons.map(r=>`<div>• ${esc(r)}</div>`).join("") : "无排除项（队列内全部已选）"}</div>
+      <b>今日剩余额度</b><div>剩余 <b>${prep.quota_remaining}</b> 封（今日已发 ${prep.sent_today} / 每日上限 ${prep.daily_cap} 封）</div>
+      <b>预计发送耗时</b><div>${esc(estStr)}（按收件人逐封投递，单封间隔 ${prep.min_delay}–${prep.max_delay} 秒）</div>
+    </div>
+
+    <div style="margin:12px 0;padding:10px 12px;border:1px solid var(--line);border-radius:8px">
+      <label style="display:block;font-weight:600;font-size:13px;margin-bottom:6px">🕒 发送时间设置（${esc(prep.timezone.display)}）</label>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <label class="small"><input type="radio" name="mc_sched_mode" value="now" checked> 确认后立即逐封发送</label>
+        <label class="small"><input type="radio" name="mc_sched_mode" value="later"> 本地定时发送：</label>
+        <input type="datetime-local" id="mc_sched_dt" disabled style="font-size:13px">
+      </div>
+      <div class="small muted" style="margin-top:6px">${esc(prep.schedule_notice)}</div>
+    </div>
+
+    <div class="small muted" style="max-height:110px;overflow:auto;border:1px solid var(--line);border-radius:6px;padding:6px 10px;margin-bottom:14px">
+      <b>即将投递的收件人清单（${prep.selected_items.length} 封）：</b>
+      ${prep.selected_items.map((it,idx)=>`<div>${idx+1}. <code>${esc(it.to)}</code> — ${esc(it.subject)}</div>`).join("")}
+    </div>
+
+    <div style="display:flex;justify-content:flex-end;gap:10px">
+      <button class="btn" id="cfm_cancel">取消（不发信）</button>
+      <button class="btn pri" id="cfm_go" style="font-weight:600;padding:8px 18px">${esc(prep.button_text)}</button>
+    </div>`;
+
+  $("#confirm_modal").classList.add("open");
+  document.querySelectorAll("input[name=mc_sched_mode]").forEach(r=>r.onchange=()=>{
+    const isLater = document.querySelector("input[name=mc_sched_mode]:checked").value === "later";
+    $("#mc_sched_dt").disabled = !isLater;
+  });
+  $("#cfm_cancel").onclick = ()=>closeConfirmModal(true);
+  $("#cfm_go").onclick = async()=>{
+    const b = $("#cfm_go");
+    const isLater = document.querySelector("input[name=mc_sched_mode]:checked").value === "later";
+    const schedVal = isLater ? ($("#mc_sched_dt").value || "").trim() : "";
+    if(isLater && !schedVal) return toast("请选择本地定时发送的具体日期与时间");
+    b.disabled = true; b.textContent = "正在提交发送任务…";
+    const tok = CURRENT_CONFIRM_TOKEN;
+    CURRENT_CONFIRM_TOKEN = "";
+    try{
+      const payload = {confirm_token: tok};
+      if(isLater) payload.scheduled_at = schedVal;
+      const r = await api(q("/api/mail/confirm_send"), payload);
+      closeConfirmModal(false);
+      MAIL_SELECTED.clear();
+      toast(isLater ? `🕒 已设定定时发送任务（${r.job.scheduled_at}）` : `🚀 已启动逐封投递任务（共 ${r.job.total} 封）`);
+      await mailView();
+    }catch(e){
+      closeConfirmModal(false);
+      toast(e.message, 4200);
+      await mailView();
+    }
+  };
 }
 
 // ---------- 收件箱与回信意向 ----------
@@ -1393,10 +2157,33 @@ async function openReply(rid){
 
 // ---------- 发送记录 ----------
 async function logView(){
-  const log = await api(q("/api/log"));
-  $("#view").innerHTML = `<div class="tablewrap"><table><thead><tr><th>发送时间</th><th>收件人</th><th>主题</th><th>客户</th><th>类型</th></tr></thead><tbody>
-    ${log.map(r=>`<tr><td class="small">${esc(r.sent_at)}</td><td>${esc(r.to)}</td><td>${esc(r.subject)}</td><td class="small">${esc(r.lead_id)}</td><td>${r.followup==="reply"?'<span class="badge b-info">人工询盘回复</span>':(r.followup&&r.followup!=="0"?`<span class="tag">开发信跟进 ${esc(r.followup)}</span>`:'<span class="tag">首封开发信</span>')}</td></tr>`).join("")
-      || '<tr><td colspan="5" class="empty">还没有发送记录</td></tr>'}</tbody></table></div>`;
+  const [log, ov] = await Promise.all([api(q("/api/log")), api(q("/api/mail/overview")).catch(()=>({history:[]}))]);
+  const hist = ov.history || [];
+  $("#view").innerHTML = `
+    <div class="toolbar">
+      <span class="muted small">正式邮件回执区分<b>“服务器已接收”</b>、<b>“失败”</b>与<b>“待核实”</b>（SMTP 服务器接收不等于已送达对方收件箱）。</span>
+      <span style="flex:1"></span>
+      <button class="btn pri" id="log_goto_mail">📮 前往邮件发送中心查看实时队列</button>
+    </div>
+    ${hist.length?`<div class="panel"><h3>邮件发送中心详细回执记录（${hist.length}）</h3>
+      <div class="tablewrap" style="max-height:360px"><table><thead><tr><th>时间</th><th>收件人</th><th>主题</th><th>类型</th><th>回执状态</th><th>失败或拦截原因</th></tr></thead><tbody>
+      ${hist.map(h=>`<tr>
+        <td class="small muted">${esc(h.timestamp)}</td>
+        <td>${esc(h.to)}</td>
+        <td>${esc(h.subject)}</td>
+        <td class="small">${h.outcome==="test_sent"?'<span class="tag">本人试发 [TEST]</span>':(h.kind==="reply"?'<span class="badge b-info">人工询盘回复</span>':'<span class="tag">批量开发信</span>')}</td>
+        <td>${_outcomeBadgeHtml(h.outcome, h.outcome_label)}</td>
+        <td class="small ${h.outcome==='failed'?'err':'muted'}">${esc(h.error||"")}</td>
+      </tr>`).join("")}</tbody></table></div></div>`:""}
+    <div class="panel"><h3>已归档发送日志 sent_log.csv（${log.length}）</h3>
+      <div class="tablewrap"><table><thead><tr><th>发送时间</th><th>收件人</th><th>主题</th><th>客户</th><th>类型</th><th>状态</th></tr></thead><tbody>
+      ${log.map(r=>`<tr><td class="small">${esc(r.sent_at)}</td><td>${esc(r.to)}</td><td>${esc(r.subject)}</td><td class="small">${esc(r.lead_id)}</td><td>${r.followup==="reply"?'<span class="badge b-info">人工询盘回复</span>':(r.followup&&r.followup!=="0"?`<span class="tag">开发信跟进 ${esc(r.followup)}</span>`:'<span class="tag">首封开发信</span>')}</td><td>${_outcomeBadgeHtml(r.outcome||"server_accepted", r.outcome==="sent_external"?"已在外部发送":"服务器已接收")}</td></tr>`).join("")
+        || '<tr><td colspan="6" class="empty">还没有正式发送记录</td></tr>'}</tbody></table></div></div>`;
+  $("#log_goto_mail").onclick = ()=>{
+    MAIL_SELECTED.clear(); TAB="mail";
+    document.querySelectorAll("#tabs button").forEach(x=>x.classList.toggle("on",x.dataset.t==="mail"));
+    render();
+  };
 }
 
 // ---------- 退订名单 ----------
@@ -1477,7 +2264,8 @@ function openDrawer(title, html, actionsHtml=""){
 }
 function closeDrawer(){ $("#drawer").classList.remove("open") }
 $("#dclose").onclick = closeDrawer;
-document.addEventListener("keydown", e=>{ if(e.key==="Escape") closeDrawer() });
+$("#confirm_modal").onclick = e=>{ if(e.target.id==="confirm_modal") closeConfirmModal(true); };
+document.addEventListener("keydown", e=>{ if(e.key==="Escape"){ closeConfirmModal(true); closeDrawer(); } });
 init().catch(e=>{ $("#view").innerHTML = `<div class="empty err">无法连接面板服务：${esc(e.message)}</div>` });
 </script>
 </body>

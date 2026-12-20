@@ -215,10 +215,14 @@ class RegressionV14Test(unittest.TestCase):
 
                     # 3) Simulate a backup that already had an accidental pre-v1.4 unsubscribe edit on disk ->
                     #    compare_backup shows the diff, merge_backup syncs restriction to formal project & keeps backup!
-                    mig_camp.add_suppression("m@mig.de")
+                    import csv as _csv
+                    mig_camp.suppression.write_text("# legacy\nm@mig.de\n", encoding="utf-8")
                     b_rows = mig_camp.load()
                     b_rows[0]["status"] = "unsubscribed"
-                    mig_camp.save(b_rows)
+                    with open(mig_camp.leads_csv, "w", newline="", encoding="utf-8-sig") as _bf:
+                        _w = _csv.DictWriter(_bf, fieldnames=common.FIELDS, extrasaction="ignore")
+                        _w.writeheader()
+                        _w.writerows(b_rows)
 
                     formal_camp = Campaign(active_root / "已迁移项目")
                     s_cmp, b_cmp = api.call(f"/api/root/compare_backup?backup={quote(str(mig_camp.dir))}")

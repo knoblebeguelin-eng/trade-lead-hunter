@@ -16,11 +16,13 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import hashlib
 import html
 import json
 import os
 import re
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -40,6 +42,7 @@ from _common import (DEMO_MARKER, FIELDS, REPLY_INTENTS, SKILL_DIR, STATUSES,  #
                      normalize_score, normalize_status, normalize_url, now,
                      parse_email_tokens, safe_score_float, save_app_config,
                      slug, split_list, today, upsert)
+from _credentials import delete_secret, get_secret, sanitize_secrets, set_secret  # noqa: E402
 import enrich as enrich_mod  # noqa: E402
 import inbox as inbox_mod  # noqa: E402
 import send as send_mod  # noqa: E402
@@ -77,8 +80,23 @@ DEFAULT_AI_SETTINGS = {
     "cli_agent": "auto",       # auto | claude | codex | gemini
     "api_provider": "deepseek",
     "api_base_url": "https://api.deepseek.com/v1",
-    "api_key": "",
     "api_model": "deepseek-chat",
+    "verified_sig": "",
+    "error_sig": "",
+    "last_error_kind": "",
+    "last_error_msg": "",
+}
+
+AI_CRED_KEY = "ai:api_key"
+
+AI_STATE_LABELS = {
+    "unconfigured": "未配置",
+    "untested": "待测试",
+    "ready": "已就绪",
+    "not_logged_in": "未登录",
+    "permission_denied": "权限不足",
+    "timeout": "请求超时",
+    "connection_error": "连接失败",
 }
 
 NOISE_DOMAINS = {
@@ -170,9 +188,7 @@ def mask_api_key(key: str) -> str:
     k = (key or "").strip()
     if not k:
         return ""
-    if len(k) <= 8:
-        return "****"
-    return f"{k[:4]}****{k[-4:]}"
+    return "********"
 
 
 def detect_cli_agents() -> list[dict]:
@@ -195,11 +211,20 @@ def get_ai_settings(include_secret: bool = False) -> dict:
     for k in DEFAULT_AI_SETTINGS:
         if k in saved and saved[k] is not None:
             merged[k] = str(saved[k]).strip()
-    raw_key = merged["api_key"]
+
+    # Migrate any legacy plaintext api_key from config.json into OS Credential Manager
+    legacy_key = str(saved.get("api_key") or "").strip()
+    if legacy_key and "****" not in legacy_key:
+        set_secret(AI_CRED_KEY, legacy_key)
+        cleaned_saved = {k: merged[k] for k in DEFAULT_AI_SETTINGS}
+        save_app_config({"ai_settings": cleaned_saved})
+
+    raw_key = get_secret(AI_CRED_KEY)
     merged["has_api_key"] = bool(raw_key)
     merged["api_key_masked"] = mask_api_key(raw_key)
-    if not include_secret:
-        merged.pop("api_key", None)
+    merged["credential_store"] = "本机凭据管理器"
+    if include_secret:
+        merged["api_key"] = raw_key
     return merged
 
 
@@ -208,10 +233,14 @@ def save_ai_settings(updates: dict) -> dict:
     for k in ("mode", "cli_agent", "api_provider", "api_base_url", "api_model"):
         if k in updates and updates[k] is not None:
             cur[k] = str(updates[k]).strip()
-    if "api_key" in updates and updates["api_key"] is not None:
+    if updates.get("clear_api_key"):
+        delete_secret(AI_CRED_KEY)
+        cur["api_key"] = ""
+    elif "api_key" in updates and updates["api_key"] is not None:
         incoming_key = str(updates["api_key"]).strip()
-        # Allow saving other fields without wiping existing key when masked placeholder is sent back
-        if "****" not in incoming_key:
+        # Empty or masked placeholder preserves existing secret in OS Credential Manager
+        if incoming_key and "****" not in incoming_key:
+            set_secret(AI_CRED_KEY, incoming_key)
             cur["api_key"] = incoming_key
     if cur["mode"] not in ("auto", "cli", "api"):
         cur["mode"] = "auto"
@@ -224,10 +253,78 @@ def save_ai_settings(updates: dict) -> dict:
     return get_ai_settings(include_secret=False)
 
 
+def _compute_engine_sig(chosen: dict, s: dict) -> str:
+    if chosen.get("kind") == "cli":
+        raw = f"cli|{chosen.get('id')}|{chosen.get('path')}"
+    elif chosen.get("kind") == "api":
+        prov = s.get("api_provider") or "openai_compat"
+        preset = PROVIDER_PRESETS.get(prov, PROVIDER_PRESETS["openai_compat"])
+        base = (s.get("api_base_url") or preset["base_url"]).rstrip("/")
+        model = s.get("api_model") or preset["default_model"]
+        kh = hashlib.sha256((s.get("api_key") or "").encode("utf-8")).hexdigest()[:20]
+        raw = f"api|{prov}|{base}|{model}|{kh}"
+    else:
+        return ""
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _record_engine_outcome(sig: str, ok: bool, error_kind: str = "", error_msg: str = "") -> None:
+    if not sig:
+        return
+    cfg = load_app_config()
+    saved = dict(DEFAULT_AI_SETTINGS)
+    if isinstance(cfg.get("ai_settings"), dict):
+        for k in DEFAULT_AI_SETTINGS:
+            if cfg["ai_settings"].get(k) is not None:
+                saved[k] = str(cfg["ai_settings"][k]).strip()
+    if ok:
+        saved["verified_sig"] = sig
+        saved["error_sig"] = ""
+        saved["last_error_kind"] = ""
+        saved["last_error_msg"] = ""
+    else:
+        if saved.get("verified_sig") == sig:
+            saved["verified_sig"] = ""
+        saved["error_sig"] = sig
+        saved["last_error_kind"] = error_kind or "connection_error"
+        saved["last_error_msg"] = error_msg[:260]
+    save_app_config({"ai_settings": saved})
+
+
+def classify_ai_error(raw_msg: str, http_code: int = 0, is_timeout: bool = False, *secrets: str) -> tuple[str, str]:
+    clean = sanitize_secrets(raw_msg, *secrets).strip()
+    low = clean.lower()
+    if is_timeout or http_code in (408, 504) or any(
+        w in low for w in ("timed out", "timeout", "deadline exceeded", "超时")
+    ):
+        return "timeout", f"AI 引擎请求超时：{clean}"
+    if http_code == 401 or any(
+        w in low for w in (
+            "not logged in", "login required", "please log in", "please sign in",
+            "auth login", "unauthenticated", "unauthorized", "invalid api key",
+            "invalid_api_key", "incorrect api key", "authentication", "未登录", "尚未登录",
+        )
+    ):
+        return "not_logged_in", f"AI 引擎未登录或身份凭证无效：{clean}"
+    if http_code == 403 or any(
+        w in low for w in (
+            "permission denied", "permission_denied", "insufficient_quota",
+            "insufficient permissions", "access denied", "forbidden",
+            "quota exceeded", "billing", "权限不足", "无权限",
+        )
+    ):
+        return "permission_denied", f"AI 引擎权限不足：{clean}"
+    return "connection_error", f"AI 引擎连接失败：{clean}"
+
+
 def resolve_active_engine(settings: dict | None = None) -> dict:
-    """Determine which AI backend will handle requests right now."""
+    """Determine which AI backend is selected and its verified/untested/error lifecycle state."""
     if AI_CALL_HOOK is not None:
-        return {"ready": True, "kind": "hook", "id": "test_hook", "label": "测试模拟 AI 引擎", "web_capable": True}
+        return {
+            "configured": True, "ready": True, "state": "ready", "status_label": "已就绪",
+            "kind": "hook", "id": "test_hook", "label": "测试模拟 AI 引擎",
+            "web_capable": True, "sig": "hook", "error_kind": "", "error_detail": "",
+        }
     s = settings or get_ai_settings(include_secret=True)
     if "api_key" not in s:
         s = get_ai_settings(include_secret=True)
@@ -239,14 +336,14 @@ def resolve_active_engine(settings: dict | None = None) -> dict:
         if pref != "auto":
             c = clis.get(pref)
             return {
-                "ready": True, "kind": "cli", "id": c["id"], "path": c["path"],
+                "kind": "cli", "id": c["id"], "path": c["path"],
                 "label": c["label"], "web_capable": True,
             } if c else None
         for cid in ("claude", "codex", "gemini"):
             if cid in clis:
                 c = clis[cid]
                 return {
-                    "ready": True, "kind": "cli", "id": c["id"], "path": c["path"],
+                    "kind": "cli", "id": c["id"], "path": c["path"],
                     "label": c["label"], "web_capable": True,
                 }
         return None
@@ -258,33 +355,57 @@ def resolve_active_engine(settings: dict | None = None) -> dict:
         preset = PROVIDER_PRESETS.get(prov, PROVIDER_PRESETS["openai_compat"])
         model = s.get("api_model") or preset["default_model"]
         return {
-            "ready": True, "kind": "api", "id": prov,
+            "kind": "api", "id": prov,
             "label": f"{preset['label'].split('（')[0]} ({model})",
             "web_capable": (prov == "gemini"),
         }
 
+    def _unconfigured(msg: str) -> dict:
+        return {
+            "configured": False, "ready": False, "state": "unconfigured",
+            "status_label": AI_STATE_LABELS["unconfigured"],
+            "kind": "none", "id": "none", "label": msg, "web_capable": False,
+            "sig": "", "error_kind": "", "error_detail": "",
+        }
+
     mode = s.get("mode") or "auto"
+    chosen = None
     if mode == "cli":
         chosen = _pick_cli()
-        if chosen:
-            return chosen
-        return {"ready": False, "kind": "none", "id": "none",
-                "label": "未检测到指定的本机 AI 助手 CLI（请在设置中切换或配置 API Key）", "web_capable": False}
-    if mode == "api":
+        if not chosen:
+            return _unconfigured("未检测到指定的本机 AI 助手 CLI（请在设置中切换或配置 API Key）")
+    elif mode == "api":
         chosen = _pick_api()
-        if chosen:
-            return chosen
-        return {"ready": False, "kind": "none", "id": "none",
-                "label": "尚未填写 API Key（点击右上角“⚙️ AI 引擎”配置）", "web_capable": False}
+        if not chosen:
+            return _unconfigured("尚未填写 API Key（点击顶部“⚙️ AI 引擎”配置）")
+    else:
+        chosen = _pick_cli() or _pick_api()
+        if not chosen:
+            return _unconfigured("未检测到本机 AI 助手或 API Key（点击“⚙️ AI 引擎”一键配置）")
 
-    # auto mode: prefer CLI (zero extra API cost), fall back to API key
-    chosen = _pick_cli() or _pick_api()
-    if chosen:
-        return chosen
+    sig = _compute_engine_sig(chosen, s)
+    if s.get("verified_sig") and s.get("verified_sig") == sig:
+        state = "ready"
+        err_kind = ""
+        err_detail = ""
+    elif s.get("error_sig") and s.get("error_sig") == sig and s.get("last_error_kind") in AI_STATE_LABELS:
+        state = s["last_error_kind"]
+        err_kind = state
+        err_detail = s.get("last_error_msg", "")
+    else:
+        state = "untested"
+        err_kind = ""
+        err_detail = ""
+
     return {
-        "ready": False, "kind": "none", "id": "none",
-        "label": "未检测到本机 AI 助手或 API Key（点击“⚙️ AI 引擎”一键配置）",
-        "web_capable": False,
+        **chosen,
+        "configured": True,
+        "ready": (state == "ready"),
+        "state": state,
+        "status_label": AI_STATE_LABELS.get(state, "待测试"),
+        "sig": sig,
+        "error_kind": err_kind,
+        "error_detail": err_detail,
     }
 
 
@@ -340,13 +461,22 @@ def call_ai(prompt: str, allow_web_search: bool = False, timeout: int = 180) -> 
     """Invoke the active AI backend (CLI subprocess via stdin, or stdlib HTTPS API call)."""
     s = get_ai_settings(include_secret=True)
     eng = resolve_active_engine(s)
+    clean_prompt = sanitize_secrets(prompt, s.get("api_key", ""))
     if AI_CALL_HOOK is not None:
-        return AI_CALL_HOOK(prompt, allow_web_search, s)
-    if not eng["ready"]:
+        return AI_CALL_HOOK(clean_prompt, allow_web_search, s)
+    if not eng.get("configured"):
         raise RuntimeError(
             "尚未检测到可用的 AI 引擎。请点击面板顶部“⚙️ AI 引擎”，选择本机已登录的 Claude Code / Codex / Gemini CLI，"
             "或填入 DeepSeek / OpenAI / Gemini API Key。"
         )
+
+    sig = eng.get("sig", "")
+    api_key = s.get("api_key", "")
+
+    def _fail(raw_msg: str, http_code: int = 0, is_timeout: bool = False) -> None:
+        ekind, cmsg = classify_ai_error(raw_msg, http_code, is_timeout, api_key)
+        _record_engine_outcome(sig, ok=False, error_kind=ekind, error_msg=cmsg)
+        raise RuntimeError(cmsg)
 
     if eng["kind"] == "cli":
         cid = eng["id"]
@@ -363,22 +493,22 @@ def call_ai(prompt: str, allow_web_search: bool = False, timeout: int = 180) -> 
 
         try:
             proc = subprocess.run(
-                cmd, input=prompt, capture_output=True, text=True,
+                cmd, input=clean_prompt, capture_output=True, text=True,
                 encoding="utf-8", errors="replace", timeout=timeout,
             )
         except subprocess.TimeoutExpired:
-            raise RuntimeError(f"{eng['label']} 响应超时（>{timeout}s），请稍后重试或调小单批处理数量")
+            _fail(f"{eng['label']} 响应超时（>{timeout}s），请稍后重试或调小单批处理数量", is_timeout=True)
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()[:300]
-            raise RuntimeError(f"{eng['label']} 调用失败（退出码 {proc.returncode}）：{detail}")
+            _fail(f"{eng['label']} 调用失败（退出码 {proc.returncode}）：{detail}")
         out = (proc.stdout or "").strip()
         if not out:
-            raise RuntimeError(f"{eng['label']} 未返回结果，请确认已在终端完成登录（或改配 API Key）")
+            _fail(f"{eng['label']} not logged in / 未返回结果，请确认已在终端完成登录")
+        _record_engine_outcome(sig, ok=True)
         return out
 
     # HTTP API mode
     prov = s["api_provider"]
-    api_key = s["api_key"]
     base_url = (s["api_base_url"] or PROVIDER_PRESETS.get(prov, PROVIDER_PRESETS["openai_compat"])["base_url"]).rstrip("/")
     model = s["api_model"] or PROVIDER_PRESETS.get(prov, PROVIDER_PRESETS["openai_compat"])["default_model"]
     ctx = ssl.create_default_context()
@@ -386,7 +516,7 @@ def call_ai(prompt: str, allow_web_search: bool = False, timeout: int = 180) -> 
     if prov == "gemini":
         url = f"{base_url}/models/{urllib.parse.quote(model)}:generateContent?key={urllib.parse.quote(api_key)}"
         payload: dict = {
-            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "contents": [{"role": "user", "parts": [{"text": clean_prompt}]}],
             "generationConfig": {"temperature": 0.2},
         }
         if allow_web_search:
@@ -399,15 +529,21 @@ def call_ai(prompt: str, allow_web_search: bool = False, timeout: int = 180) -> 
             with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
         except urllib.error.HTTPError as e:
-            body = e.read().decode("utf-8", errors="replace")[:300]
-            raise RuntimeError(f"Gemini API 错误 (HTTP {e.code})：{body}")
+            try:
+                body = e.read().decode("utf-8", errors="replace")[:300]
+            finally:
+                e.close()
+            _fail(f"Gemini API (HTTP {e.code})：{body}", http_code=e.code)
+        except (TimeoutError, socket.timeout) as e:
+            _fail(f"Gemini API 连接超时：{e}", is_timeout=True)
         except OSError as e:
-            raise RuntimeError(f"无法连接 Gemini API：{e}")
+            _fail(f"无法连接 Gemini API：{e}", is_timeout=("timed out" in str(e).lower()))
         cands = data.get("candidates") or []
         parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
         text = "\n".join(p.get("text", "") for p in parts if p.get("text")).strip()
         if not text:
-            raise RuntimeError(f"Gemini API 未返回文本内容：{json.dumps(data, ensure_ascii=False)[:240]}")
+            _fail(f"Gemini API 未返回文本内容：{json.dumps(data, ensure_ascii=False)[:240]}")
+        _record_engine_outcome(sig, ok=True)
         return text
 
     if prov == "anthropic":
@@ -416,7 +552,7 @@ def call_ai(prompt: str, allow_web_search: bool = False, timeout: int = 180) -> 
             "model": model,
             "max_tokens": 4096,
             "temperature": 0.2,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": [{"role": "user", "content": clean_prompt}],
         }
         req = urllib.request.Request(
             url, data=json.dumps(payload).encode("utf-8"),
@@ -431,14 +567,20 @@ def call_ai(prompt: str, allow_web_search: bool = False, timeout: int = 180) -> 
             with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
         except urllib.error.HTTPError as e:
-            body = e.read().decode("utf-8", errors="replace")[:300]
-            raise RuntimeError(f"Anthropic API 错误 (HTTP {e.code})：{body}")
+            try:
+                body = e.read().decode("utf-8", errors="replace")[:300]
+            finally:
+                e.close()
+            _fail(f"Anthropic API (HTTP {e.code})：{body}", http_code=e.code)
+        except (TimeoutError, socket.timeout) as e:
+            _fail(f"Anthropic API 连接超时：{e}", is_timeout=True)
         except OSError as e:
-            raise RuntimeError(f"无法连接 Anthropic API：{e}")
+            _fail(f"无法连接 Anthropic API：{e}", is_timeout=("timed out" in str(e).lower()))
         blocks = data.get("content") or []
         text = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
         if not text:
-            raise RuntimeError("Anthropic API 未返回文本内容")
+            _fail("Anthropic API 未返回文本内容")
+        _record_engine_outcome(sig, ok=True)
         return text
 
     # Default: OpenAI-compatible (/v1/chat/completions -> DeepSeek, OpenAI, Qwen, SiliconFlow, Ollama)
@@ -448,7 +590,7 @@ def call_ai(prompt: str, allow_web_search: bool = False, timeout: int = 180) -> 
         "temperature": 0.2,
         "messages": [
             {"role": "system", "content": "You are an expert B2B foreign-trade research and sales assistant. Always follow output format instructions strictly."},
-            {"role": "user", "content": prompt},
+            {"role": "user", "content": clean_prompt},
         ],
     }
     headers = {"Content-Type": "application/json"}
@@ -459,17 +601,23 @@ def call_ai(prompt: str, allow_web_search: bool = False, timeout: int = 180) -> 
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
     except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")[:300]
-        raise RuntimeError(f"AI 接口错误 (HTTP {e.code})：{body}")
+        try:
+            body = e.read().decode("utf-8", errors="replace")[:300]
+        finally:
+            e.close()
+        _fail(f"AI 接口 (HTTP {e.code})：{body}", http_code=e.code)
+    except (TimeoutError, socket.timeout) as e:
+        _fail(f"AI 接口连接超时 ({base_url})：{e}", is_timeout=True)
     except OSError as e:
-        raise RuntimeError(f"无法连接 AI 接口 ({url})：{e}")
+        _fail(f"无法连接 AI 接口 ({base_url})：{e}", is_timeout=("timed out" in str(e).lower()))
     choices = data.get("choices") or []
     msg = (choices[0].get("message") or {}).get("content", "") if choices else ""
     if isinstance(msg, list):
         msg = "\n".join(x.get("text", "") for x in msg if isinstance(x, dict))
     text = str(msg).strip()
     if not text:
-        raise RuntimeError("AI 接口返回内容为空")
+        _fail("AI 接口返回内容为空")
+    _record_engine_outcome(sig, ok=True)
     return text
 
 
@@ -481,14 +629,17 @@ def call_ai_json(prompt: str, allow_web_search: bool = False, timeout: int = 180
 def test_ai_engine() -> dict:
     t0 = time.time()
     eng = resolve_active_engine()
-    if not eng["ready"]:
+    if not eng.get("configured"):
         raise RuntimeError(eng["label"])
     res = call_ai_json('请仅输出如下 JSON 对象，不要附加任何其他文字：{"ok": true, "greeting": "外贸猎客 AI 引擎连接正常"}',
                        allow_web_search=False, timeout=45)
     elapsed = round(time.time() - t0, 2)
+    refreshed = resolve_active_engine()
     return {
         "ok": True,
-        "engine": eng["label"],
+        "engine": refreshed["label"],
+        "state": refreshed["state"],
+        "status_label": refreshed["status_label"],
         "elapsed_sec": elapsed,
         "reply": res.get("greeting", "OK") if isinstance(res, dict) else "OK",
     }
@@ -687,51 +838,107 @@ def public_web_search_buyers(queries: list[str], max_leads: int = 15, log_fn: Ca
     return collected[:max_leads]
 
 
-# ---------------- Profile Auto-Builder ----------------
-def sync_profile_from_inputs(c: Campaign, params: dict) -> str:
+# ---------------- Profile Initialization & Non-Destructive Preservation ----------------
+def _fill_template_blank_fields(template_text: str, params: dict) -> str:
+    """Fill ONLY blank placeholder lines in profile.md; never overwrite user-entered content."""
     product = str(params.get("product") or "").strip()
     country = str(params.get("country") or "").strip()
-    buyer_types = str(params.get("buyer_types") or "进口商、批发商、区域分销商 (importer / wholesaler / distributor)").strip()
-    exclude_types = str(params.get("exclude_types") or "同行生产制造工厂、纯C端零售个人店").strip()
+    buyer_types = str(params.get("buyer_types") or "").strip()
+    exclude_types = str(params.get("exclude_types") or "").strip()
     sender_info = str(params.get("sender_info") or "").strip()
+    mkt_str = ""
+    if country:
+        mkt = resolve_market_info(country)
+        mkt_str = f"{mkt['country']}（{mkt['cn']}）" if mkt["country"] != mkt["cn"] else mkt["country"]
 
-    existing = c.profile.read_text(encoding="utf-8") if c.profile.exists() else ""
-    if not product and existing:
-        return existing
-    if not product:
-        return existing
+    fill_rules = [
+        (re.compile(r"^(\s*-\s*(?:Name\s*/\s*category|主营产品)\s*[：:])\s*$", re.I), product),
+        (re.compile(r"^(\s*-\s*(?:Countries\s*/\s*cities[^:：]*|目标国家/地区)\s*[：:])\s*$", re.I), mkt_str),
+        (re.compile(r"^(\s*-\s*(?:Buyer types to target[^:：]*|目标买家类型)\s*[：:])\s*$", re.I), buyer_types),
+        (re.compile(r"^(\s*-\s*(?:Buyer types to exclude[^:：]*|排除类型)\s*[：:])\s*$", re.I), exclude_types),
+        (re.compile(r"^(\s*-\s*(?:Name\s*&\s*title|发件人及企业署名)\s*[：:])\s*$", re.I), sender_info),
+    ]
+    out_lines = []
+    for line in template_text.splitlines():
+        replaced = False
+        for rx, val in fill_rules:
+            if val:
+                m = rx.match(line)
+                if m:
+                    out_lines.append(f"{m.group(1)} {val}")
+                    replaced = True
+                    break
+        if not replaced:
+            out_lines.append(line)
+    return "\n".join(out_lines) + "\n"
 
-    mkt = resolve_market_info(country)
-    content = (
-        f"# 外贸获客项目画像：{product}\n\n"
-        f"## 1. 我方产品与核心卖点\n"
-        f"- 主营产品：{product}\n"
-        + (f"- 发件人及企业署名：{sender_info}\n" if sender_info else "")
-        + f"\n## 2. 目标市场与理想买家画像 (ICP)\n"
-        f"- 目标国家/地区：{mkt['country']}（{mkt['cn']}）\n"
-        f"- 目标买家类型：{buyer_types}\n"
-        f"- 排除类型：{exclude_types}\n"
-    )
+
+def init_profile_if_missing(c: Campaign, params: dict | None = None) -> str:
+    """Initialize profile.md ONLY when a campaign is newly created and has no profile.md yet."""
+    if c.profile.exists():
+        return c.profile.read_text(encoding="utf-8")
     c.ensure()
+    tpl_path = SKILL_DIR / "templates" / "profile.md"
+    base_txt = tpl_path.read_text(encoding="utf-8") if tpl_path.exists() else (
+        "# Campaign profile · 获客项目画像\n\n## Product\n- Name / category:\n- MOQ:\n\n"
+        "## Selling points (only true, verifiable claims)\n- Certifications:\n\n"
+        "## Target market\n- Countries / cities (priority order):\n"
+        "- Buyer types to target:\n- Buyer types to exclude:\n\n"
+        "## Sender\n- Name & title:\n- Company:\n"
+    )
+    if params:
+        p_defaults = dict(params)
+        p_defaults.setdefault("buyer_types", "进口商、批发商、区域分销商 (importer / wholesaler / distributor)")
+        p_defaults.setdefault("exclude_types", "同行生产制造工厂、纯C端零售个人店")
+        content = _fill_template_blank_fields(base_txt, p_defaults)
+    else:
+        content = base_txt
     c.profile.write_text(content, encoding="utf-8")
     return content
+
+
+def sync_profile_from_inputs(c: Campaign, params: dict, only_if_missing: bool = False) -> str:
+    """Non-destructive profile helper: initializes if missing; never overwrites non-blank user fields."""
+    if not c.profile.exists():
+        return init_profile_if_missing(c, params)
+    existing = c.profile.read_text(encoding="utf-8")
+    if only_if_missing:
+        return existing
+    updated = _fill_template_blank_fields(existing, params)
+    if updated != existing:
+        c.ensure()
+        c.profile.write_text(updated, encoding="utf-8")
+    return updated
 
 
 def parse_profile_defaults(profile_text: str) -> dict:
     """Extract product & country hints from existing profile.md to pre-fill the UI form."""
     prod = ""
     country = ""
-    m_p = re.search(r"主营产品[：:]\s*(.+)", profile_text or "")
-    if m_p:
-        prod = m_p.group(1).strip()
-    elif profile_text:
-        for line in profile_text.splitlines():
-            if line.startswith("# ") and "模板" not in line and "Project" not in line:
-                prod = line.lstrip("# ").split("：")[-1].strip()
-                break
-    m_c = re.search(r"目标国家/地区[：:]\s*([^\n（(]+)", profile_text or "")
-    if m_c:
-        country = m_c.group(1).strip()
+    txt = profile_text or ""
+    for pat in (
+        r"主营产品[：:]\s*(.+)",
+        r"Name\s*/\s*category[：:]\s*(.+)",
+    ):
+        m_p = re.search(pat, txt, re.I)
+        if m_p and m_p.group(1).strip():
+            prod = m_p.group(1).strip()
+            break
+    if not prod and txt:
+        for line in txt.splitlines():
+            if line.startswith("# ") and "模板" not in line and "Campaign profile" not in line and "Project" not in line:
+                cand = line.lstrip("# ").split("：")[-1].strip()
+                if cand and cand != "获客项目画像":
+                    prod = cand
+                    break
+    for pat in (
+        r"目标国家/地区[：:]\s*([^\n（(]+)",
+        r"Countries\s*/\s*cities[^:：\n]*[：:]\s*([^\n（(]+)",
+    ):
+        m_c = re.search(pat, txt, re.I)
+        if m_c and m_c.group(1).strip():
+            country = m_c.group(1).strip()
+            break
     return {"product": prod, "country": country}
 
 
@@ -780,9 +987,9 @@ def run_find_leads(c: Campaign, params: dict, ctx: TaskContext) -> dict:
 
     ctx.check_cancel()
     with ctx.write_lock:
-        profile_txt = sync_profile_from_inputs(c, params)
+        profile_txt = c.profile.read_text(encoding="utf-8") if c.profile.exists() else ""
         existing_doms = {r.get("domain") or domain_of(r.get("website", "")) for r in c.load()}
-    ctx.log(f"📝 已更新项目画像：{product} → {mkt['cn']} ({mkt['country']})", progress=8, step="生成多语种买家搜索词")
+    ctx.log(f"📝 本轮搜客目标：{product} → {mkt['cn']} ({mkt['country']})", progress=8, step="生成多语种买家搜索词")
 
     queries = build_localized_queries(product, country_raw, buyer_types)
     eng = resolve_active_engine()
@@ -790,7 +997,7 @@ def run_find_leads(c: Campaign, params: dict, ctx: TaskContext) -> dict:
     seen_cand_doms: set[str] = set(d for d in existing_doms if d)
 
     # 1) Optional AI query expansion + AI web search discovery
-    if eng["ready"]:
+    if eng.get("configured"):
         ctx.check_cancel()
         if eng["web_capable"]:
             ctx.log(f"🤖 正在调用 {eng['label']} 联网检索 {mkt['cn']} 真实进口商与批发商...", progress=18, step="AI 联网搜索海外买家")
@@ -947,6 +1154,8 @@ def run_find_leads(c: Campaign, params: dict, ctx: TaskContext) -> dict:
             if snap:
                 (c.pages / f"{lid}.txt").write_text(snap, encoding="utf-8")
         c.save(rows)
+        if saved_ids:
+            sync_profile_from_inputs(c, params)
 
     # 5) Independent Email Domain DNS MX Check
     ctx.check_cancel()
@@ -979,7 +1188,7 @@ def run_find_leads(c: Campaign, params: dict, ctx: TaskContext) -> dict:
 
 def run_score_leads(c: Campaign, params: dict, ctx: TaskContext) -> dict:
     eng = resolve_active_engine()
-    if not eng["ready"]:
+    if not eng.get("configured"):
         raise RuntimeError(eng["label"])
 
     only_ids = set(params.get("lead_ids") or [])
@@ -1135,7 +1344,7 @@ def _clean_single_line_paragraphs(body: str) -> str:
 
 def run_generate_drafts(c: Campaign, params: dict, ctx: TaskContext) -> dict:
     eng = resolve_active_engine()
-    if not eng["ready"]:
+    if not eng.get("configured"):
         raise RuntimeError(eng["label"])
 
     only_ids = set(params.get("lead_ids") or [])
@@ -1147,6 +1356,17 @@ def run_generate_drafts(c: Campaign, params: dict, ctx: TaskContext) -> dict:
     with ctx.write_lock:
         rows = c.load()
         supp = c.suppressed()
+        replies_all = inbox_mod.load_replies(c)
+        declined_emails = {
+            (rep.get("from_email") or "").strip().lower()
+            for rep in replies_all
+            if rep.get("intent") in ("not_interested", "unsubscribe", "bounce") and rep.get("from_email")
+        }
+        declined_lids = {
+            rep.get("lead_id")
+            for rep in replies_all
+            if rep.get("intent") in ("not_interested", "unsubscribe") and rep.get("lead_id")
+        }
         profile_txt = c.profile.read_text(encoding="utf-8") if c.profile.exists() else ""
         existing_draft_leads = set()
         if c.drafts.exists() and not overwrite_existing:
@@ -1161,6 +1381,10 @@ def run_generate_drafts(c: Campaign, params: dict, ctx: TaskContext) -> dict:
         st = normalize_status(r.get("status", ""))[0]
         if st in ("unsubscribed", "bounced", "skip", "replied", "meeting", "won"):
             continue
+        if (r.get("reply_intent") or "").strip().lower() in ("not_interested", "unsubscribe", "bounce"):
+            continue
+        if r["id"] in declined_lids:
+            continue
         if followup_num == 0 and st == "sent":
             continue
         if has_contact_hold(r):
@@ -1174,7 +1398,12 @@ def run_generate_drafts(c: Campaign, params: dict, ctx: TaskContext) -> dict:
             if r["id"] in existing_draft_leads:
                 continue
         addrs = parse_email_tokens(r.get("emails", ""), allow_domains=False)[0]
-        active = [e for e in addrs if not is_suppressed(e, supp) and verify_mod.check_syntax_and_policy(e)["status"] != "invalid"]
+        active = [
+            e for e in addrs
+            if not is_suppressed(e, supp)
+            and e.lower() not in declined_emails
+            and verify_mod.check_syntax_and_policy(e)["status"] != "invalid"
+        ]
         if not active:
             continue
         eligible.append((r, active[0]))
@@ -1291,7 +1520,7 @@ def run_generate_drafts(c: Campaign, params: dict, ctx: TaskContext) -> dict:
 
 def run_analyze_replies(c: Campaign, params: dict, ctx: TaskContext) -> dict:
     eng = resolve_active_engine()
-    if not eng["ready"]:
+    if not eng.get("configured"):
         raise RuntimeError(eng["label"])
 
     sync_imap = bool(params.get("sync_imap", False))
@@ -1442,25 +1671,42 @@ def build_daily_plan_data(c: Campaign) -> dict:
                     "valid": len(errs) == 0, "to": meta.get("to", ""),
                 })
 
-    sent_Replies_rids = {r.get("draft", "") for r in sent_log if r.get("followup") == "reply"}  # historical
+    sent_reply_rids = {
+        (r.get("reply_to_id") or "").strip()
+        for r in sent_log
+        if r.get("followup") == "reply" and r.get("reply_to_id")
+    }
+    declined_emails = {
+        (rep.get("from_email") or "").strip().lower()
+        for rep in replies
+        if rep.get("intent") in ("not_interested", "unsubscribe", "bounce") and rep.get("from_email")
+    }
+    declined_lids = {
+        rep.get("lead_id")
+        for rep in replies
+        if rep.get("intent") in ("not_interested", "unsubscribe") and rep.get("lead_id")
+    }
 
-    # 1) Urgent buyer inquiries needing human reply
+    # 1) Urgent buyer inquiries needing human reply (handled reply_ids exit "今日必回"; new reply_ids still alert!)
     urgent_replies = []
     for rep in replies:
         if rep.get("intent") not in ("interested", "question", "referral"):
+            continue
+        rid = rep.get("reply_id", "")
+        if rep.get("reply_state") in ("sent", "sent_external") or (rid and rid in sent_reply_rids):
             continue
         sender = (rep.get("from_email") or "").strip().lower()
         if sender and is_suppressed(sender, supp):
             continue
         urgent_replies.append({
-            "reply_id": rep["reply_id"],
+            "reply_id": rid,
             "lead_id": rep.get("lead_id", ""),
             "company": rep.get("company", ""),
             "from_email": rep.get("from_email", ""),
             "intent": rep.get("intent", ""),
             "received_at": rep.get("received_at", ""),
             "summary": rep.get("summary", ""),
-            "draft_name": reply_draft_by_rid.get(rep["reply_id"], ""),
+            "draft_name": reply_draft_by_rid.get(rid, ""),
         })
 
     # 2) Due follow-ups (3+ days after initial cold email -> followup 1; 7+ days after followup 1 -> followup 2)
@@ -1468,9 +1714,8 @@ def build_daily_plan_data(c: Campaign) -> dict:
     for s in sent_log:
         if s.get("followup") == "reply":
             continue
-        key = s.get("lead_id") or s.get("to", "").lower()
-        if key:
-            sent_by_lead.setdefault(key, []).append(s)
+        for k in filter(None, [s.get("lead_id", ""), (s.get("to") or "").strip().lower()]):
+            sent_by_lead.setdefault(k, []).append(s)
 
     due_followups = []
     ready_first_touch = []
@@ -1481,7 +1726,7 @@ def build_daily_plan_data(c: Campaign) -> dict:
         st = normalize_status(r.get("status", ""))[0]
         hold = has_contact_hold(r)
         addrs = parse_email_tokens(r.get("emails", ""), allow_domains=False)[0]
-        active_addrs = [e for e in addrs if not is_suppressed(e, supp)]
+        active_addrs = [e for e in addrs if not is_suppressed(e, supp) and e.lower() not in declined_emails]
 
         if hold:
             needs_review.append({
@@ -1491,8 +1736,23 @@ def build_daily_plan_data(c: Campaign) -> dict:
             continue
         if st in ("unsubscribed", "bounced", "skip", "won", "meeting", "replied"):
             continue
+        if (r.get("reply_intent") or "").strip().lower() in ("not_interested", "unsubscribe", "bounce") or r["id"] in declined_lids:
+            continue
 
-        prev_sends = sent_by_lead.get(r["id"]) or (sent_by_lead.get(active_addrs[0]) if active_addrs else None) or []
+        prev_sends = sent_by_lead.get(r["id"]) or []
+        if not prev_sends:
+            for addr in addrs:
+                if sent_by_lead.get(addr.lower()):
+                    prev_sends = sent_by_lead[addr.lower()]
+                    break
+
+        if st == "sent" and not prev_sends:
+            needs_review.append({
+                "id": r["id"], "company": r.get("company", ""), "kind": "sent_without_log",
+                "detail": "客户状态已标记为“已发信”，但缺少本地发送日志记录，已转入待核实（不再推荐首封开发信）",
+                "grade": r.get("grade", ""),
+            })
+            continue
         if prev_sends and active_addrs:
             last = prev_sends[-1]
             try:
@@ -1567,7 +1827,7 @@ def run_daily_plan(c: Campaign, params: dict, ctx: TaskContext) -> dict:
         profile_txt = c.profile.read_text(encoding="utf-8") if c.profile.exists() else ""
 
     eng = resolve_active_engine()
-    if eng["ready"] and bool(params.get("with_ai_advice", True)):
+    if eng.get("configured") and bool(params.get("with_ai_advice", True)):
         ctx.check_cancel()
         ctx.log(f"🤖 正在调用 {eng['label']} 生成今日外贸跟进优先级建议...", progress=70, step="生成 AI 今日行动建议")
         summary_for_ai = {
@@ -1712,9 +1972,10 @@ class WorkbenchTaskManager:
                 rec["error"] = str(e)
                 rec["finished_at"] = now()
             except Exception as e:
-                ctx.log(f"❌ 任务中断：{e}")
+                safe_err = sanitize_secrets(str(e))
+                ctx.log(f"❌ 任务中断：{safe_err}")
                 rec["status"] = "error"
-                rec["error"] = str(e)
+                rec["error"] = safe_err
                 rec["finished_at"] = now()
 
         threading.Thread(target=_worker, name=f"tlh-{tid}", daemon=True).start()

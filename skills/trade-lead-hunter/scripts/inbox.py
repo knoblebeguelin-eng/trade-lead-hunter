@@ -36,12 +36,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (DEMO_MARKER, Campaign, REPLY_INTENTS, STATUSES,  # noqa: E402
                      add_contact_hold, domain_of, int_range, is_suppressed,
                      join_list, now, parse_email_tokens, split_list)
+from _credentials import campaign_cred_key, get_secret, sanitize_secrets  # noqa: E402
 from verify_emails import FREE_MAIL_DOMAINS  # noqa: E402
 
 REPLY_FIELDS = [
     "reply_id", "received_at", "lead_id", "company", "from_email", "from_name",
     "subject", "intent", "confidence", "ai_reviewed", "summary", "extracted_contacts",
-    "snippet", "message_id", "in_reply_to",
+    "snippet", "message_id", "in_reply_to", "reply_state", "replied_at",
 ]
 
 INTENT_CN = {
@@ -156,6 +157,11 @@ def load_imap_config(c: Campaign) -> dict:
     for k, var in env.items():
         if os.environ.get(var):
             cfg[k] = os.environ[var]
+    if not cfg.get("password") or "YOUR_" in str(cfg.get("password", "")):
+        ckey = campaign_cred_key(c.dir)
+        sec = get_secret(f"{ckey}:imap") or get_secret(ckey) or os.environ.get("SMTP_PASSWORD", "")
+        if sec:
+            cfg["password"] = sec
     cfg["port"] = int(cfg.get("port") or 993)
     if isinstance(cfg.get("ssl"), str):
         cfg["ssl"] = cfg["ssl"].lower() in ("1", "true", "yes")
@@ -500,7 +506,7 @@ def process_messages(c: Campaign, raw_messages: list[bytes], self_email: str = "
                     lead_by_email.setdefault(to_e, leads_by_id[lid])
 
     existing_replies = load_replies(c)
-    seen_msgids = {r["message_id"] for r in existing_replies if r.get("message_id")}
+    seen_msgids = {re.sub(r"\s+", "", r["message_id"]) for r in existing_replies if r.get("message_id")}
     seen_ids = {r["reply_id"] for r in existing_replies}
 
     stats = {"scanned": len(raw_messages), "matched": 0, "skipped_duplicate": 0,
@@ -510,7 +516,7 @@ def process_messages(c: Campaign, raw_messages: list[bytes], self_email: str = "
     parsed_items = []
     for idx, raw in enumerate(raw_messages):
         msg = email.message_from_bytes(raw, policy=email.policy.default)
-        msgid = (str(msg.get("Message-ID") or "")).strip()
+        msgid = re.sub(r"\s+", "", str(msg.get("Message-ID") or "")).strip()
         if msgid and msgid in seen_msgids:
             stats["skipped_duplicate"] += 1
             continue
@@ -520,19 +526,20 @@ def process_messages(c: Campaign, raw_messages: list[bytes], self_email: str = "
         if self_email and from_email == self_email:
             continue
 
+        raw_date_hdr = str(msg.get("Date") or "").strip()
         try:
-            dt = parsedate_to_datetime(str(msg.get("Date") or ""))
+            dt = parsedate_to_datetime(raw_date_hdr)
             if dt.tzinfo is not None:
                 dt = dt.astimezone().replace(tzinfo=None)
             recv_at = dt.replace(microsecond=0).isoformat(sep=" ")
         except Exception:
             recv_at = now()
-        parsed_items.append((recv_at, idx, msg, msgid, from_name, from_email))
+        parsed_items.append((recv_at, idx, msg, msgid, from_name, from_email, raw_date_hdr))
 
     parsed_items.sort(key=lambda x: (x[0], x[1]))
     touched_leads: dict[str, dict] = {}
 
-    for recv_at, _, msg, msgid, from_name, from_email in parsed_items:
+    for recv_at, _, msg, msgid, from_name, from_email, raw_date_hdr in parsed_items:
         if msgid and msgid in seen_msgids:
             stats["skipped_duplicate"] += 1
             continue
@@ -577,7 +584,9 @@ def process_messages(c: Campaign, raw_messages: list[bytes], self_email: str = "
             continue
 
         clean_text = body if bounce else strip_quoted_reply(body)
-        digest = hashlib.sha1((msgid or f"{from_email}|{subject}|{recv_at}").encode("utf-8", "replace")).hexdigest()[:10]
+        norm_clean = re.sub(r"\s+", " ", clean_text).strip()[:500]
+        dedupe_basis = msgid or f"{from_email}|{subject}|{raw_date_hdr}|{norm_clean}"
+        digest = hashlib.sha1(dedupe_basis.encode("utf-8", "replace")).hexdigest()[:10]
         reply_id = f"{matched_lead['id']}_{digest}"
         if reply_id in seen_ids:
             stats["skipped_duplicate"] += 1
@@ -613,6 +622,8 @@ def process_messages(c: Campaign, raw_messages: list[bytes], self_email: str = "
             "snippet": re.sub(r"\s+", " ", clean_text)[:240],
             "message_id": msgid,
             "in_reply_to": in_reply_to,
+            "reply_state": "",
+            "replied_at": "",
         }
         (c.replies_dir / f"{reply_id}.json").write_text(
             json.dumps(dict(record, body=body, clean_body=clean_text), ensure_ascii=False, indent=2),
@@ -657,9 +668,11 @@ def fetch_imap_raw(cfg: dict, days: int = 30, max_msgs: int = 200, folder: str =
             conn = imaplib.IMAP4(cfg["host"], int(cfg["port"]))
         conn.login(cfg["user"], cfg["password"])
     except imaplib.IMAP4.error as e:
-        sys.exit(f"IMAP 登录失败：{e}\n请检查邮箱账号、授权码以及是否已在邮箱后台开启 IMAP 服务。")
+        safe_e = sanitize_secrets(str(e), str(cfg.get("password", "")))
+        sys.exit(f"IMAP 登录失败：{safe_e}\n请检查邮箱账号、授权码以及是否已在邮箱后台开启 IMAP 服务。")
     except OSError as e:
-        sys.exit(f"无法连接 IMAP 服务器 {cfg['host']}:{cfg['port']}：{e}")
+        safe_e = sanitize_secrets(str(e), str(cfg.get("password", "")))
+        sys.exit(f"无法连接 IMAP 服务器 {cfg['host']}:{cfg['port']}：{safe_e}")
 
     try:
         # NetEase 163 / qiye.163 requires RFC 2971 IMAP ID before SELECT
@@ -742,6 +755,31 @@ def cmd_show(a):
         if d.get(k):
             print(f"{k:18}: {d[k]}")
     print("\n--- Clean Reply Body ---\n" + (d.get("clean_body") or d.get("body") or ""))
+
+
+def mark_reply_handled(c: Campaign, reply_id: str, state: str = "sent", handled_at: str = "") -> dict | None:
+    """Record reply completion against the original reply_id so it exits '今日必回' without muting future emails."""
+    rid = (reply_id or "").strip()
+    if not rid:
+        return None
+    ts = handled_at or now()
+    rows = load_replies(c)
+    rec = next((r for r in rows if r.get("reply_id") == rid), None)
+    if not rec:
+        return None
+    rec["reply_state"] = state
+    rec["replied_at"] = ts
+    save_replies(c, rows)
+    detail_path = c.replies_dir / f"{rid}.json"
+    if detail_path.exists():
+        try:
+            d = json.loads(detail_path.read_text(encoding="utf-8"))
+            d["reply_state"] = state
+            d["replied_at"] = ts
+            detail_path.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+    return rec
 
 
 def set_reply_intent(

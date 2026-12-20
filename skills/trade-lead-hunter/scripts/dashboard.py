@@ -8,8 +8,9 @@ Full visual CRM: unified data directory with AI assistant, create/switch/import 
 removable onboarding demo campaign, add/import (Chinese headers + Excel TSV + 3-row preview +
 column mapping + per-row error report)/batch-edit/delete leads, table + Sales Kanban pipeline,
 independent email domain MX checks, inbox reply & intent recognition, separate manual inquiry-reply
-drafts vs cold outreach drafts, profile editor, suppression list and exact filtered CSV export.
-Sending email is deliberately NOT possible from the dashboard - use send.py.
+drafts vs cold outreach drafts, Mail Send Center (3-tier check, preview, test-to-self, versioned
+human confirmation, scheduled/paused/resumable delivery, OS Credential Manager), profile editor,
+suppression list and exact filtered CSV export.
 """
 from __future__ import annotations
 
@@ -41,9 +42,11 @@ from _common import (DEMO_MARKER, EMAIL_CHECKS, FIELDS, MIGRATED_MARKER,  # noqa
                      normalize_status, now, parse_email_tokens,
                      record_migration, register_recent_root, safe_score_float,
                      set_data_root, slug, split_list, upsert)
+from _credentials import sanitize_secrets  # noqa: E402
 import ai_workbench as wb_mod  # noqa: E402
 import inbox as inbox_mod  # noqa: E402
 import leads as leads_mod  # noqa: E402
+import mail_center as mail_mod  # noqa: E402
 import send as send_mod  # noqa: E402
 import verify_emails as verify_mod  # noqa: E402
 
@@ -51,10 +54,11 @@ HTML_FILE = Path(__file__).resolve().parent / "dashboard.html"
 NAME_RE = re.compile(r"^[\w\-. ()（）]{1,80}$", re.UNICODE)
 DRAFT_RE = re.compile(r"^[\w\-.@]{1,120}\.md$", re.UNICODE)
 REPLY_ID_RE = re.compile(r"^[\w\-.@]{1,140}$", re.UNICODE)
-EDITABLE = [f for f in FIELDS if f not in ("id", "domain", "created_at", "updated_at")]
+EDITABLE = [f for f in FIELDS if f not in ("id", "domain", "hold_reason", "email_source", "created_at", "updated_at")]
 DEMO_NAME = "示例项目-虚构海外买家（可一键清除）"
-LOCK = threading.Lock()
+LOCK = threading.RLock()
 TASK_MGR = wb_mod.WorkbenchTaskManager(write_lock=LOCK)
+MAIL_MGR = mail_mod.MailSendCenterManager(write_lock=LOCK)
 
 
 class ApiError(Exception):
@@ -171,6 +175,7 @@ def stats(c: Campaign) -> dict:
     prof_defaults = wb_mod.parse_profile_defaults(
         c.profile.read_text(encoding="utf-8") if c.profile.exists() else ""
     )
+    mail_view = mail_mod.get_mail_account_view(c)
     return {
         "total": len(rows),
         "with_email": sum(1 for r in rows if r["emails"]),
@@ -182,6 +187,7 @@ def stats(c: Campaign) -> dict:
         "pending_replies_count": pending_replies,
         "profile_defaults": prof_defaults,
         "daily_plan": wb_mod.load_saved_daily_plan(c),
+        "mail_statuses": mail_view["statuses"],
         "by_status": count("status"),
         "by_grade": count("grade"),
         "by_country": count("country"),
@@ -202,33 +208,7 @@ def stats(c: Campaign) -> dict:
 
 
 def drafts_info(c: Campaign) -> list[dict]:
-    leads = {r["id"]: r for r in c.load()}
-    log = send_mod.read_log(c)
-    suppressed = c.suppressed()
-    verified_map = send_mod.load_verified_map(c)
-    replies_map = send_mod.load_replies_map(c)
-    is_demo = (c.dir / DEMO_MARKER).exists()
-    out = []
-    seen_by_kind: dict[str, set[str]] = {"cold": set(), "reply": set()}
-    for p in sorted(c.drafts.glob("*.md")):
-        meta, body = send_mod.parse_draft(p)
-        kind = "reply" if send_mod.is_reply_draft(meta) else "cold"
-        errs, warns = send_mod.validate(
-            p, meta, body, leads, log, suppressed, verified_map, replies_map, is_demo=is_demo,
-        )
-        to = meta.get("to", "").lower()
-        if to and to in seen_by_kind[kind]:
-            errs.append(f"本批次中已有另一封草稿发给 {meta['to']}")
-        if to and not errs:
-            seen_by_kind[kind].add(to)
-        out.append({
-            "name": p.name, "kind": kind, "to": meta.get("to", ""),
-            "subject": meta.get("subject", ""), "lead_id": meta.get("lead_id", ""),
-            "followup": meta.get("followup", "0"), "reply_to_id": meta.get("reply_to_id", ""),
-            "in_reply_to": meta.get("in_reply_to", ""), "is_demo": is_demo,
-            "errors": errs, "warnings": warns, "words": len(re.findall(r"\w+", body)),
-        })
-    return out
+    return send_mod.classify_campaign_drafts(c)
 
 
 def _validate_field(k: str, v: str) -> str:
@@ -459,7 +439,7 @@ class Handler(BaseHTTPRequestHandler):
             route = getattr(self, f"{method.lower()}_{url.path.strip('/').replace('/', '_')}", None)
             if not route or not url.path.startswith("/api/"):
                 raise ApiError(404, "not found")
-            if url.path == "/api/ai/test":
+            if url.path in ("/api/ai/test", "/api/mail/test_smtp", "/api/mail/test_imap", "/api/mail/test_send"):
                 result = route(q)
             else:
                 with LOCK:
@@ -467,11 +447,11 @@ class Handler(BaseHTTPRequestHandler):
             if result is not None:
                 self.send_json(result)
         except ApiError as e:
-            self.send_json({"error": str(e)}, e.status)
+            self.send_json({"error": sanitize_secrets(str(e))}, e.status)
         except SystemExit as e:
-            self.send_json({"error": str(e.code)}, 400)
+            self.send_json({"error": sanitize_secrets(str(e.code))}, 400)
         except Exception as e:
-            self.send_json({"error": f"{type(e).__name__}: {e}"}, 500)
+            self.send_json({"error": sanitize_secrets(f"{type(e).__name__}: {e}")}, 500)
 
     # ---------- GET api ----------
     def get_api_meta(self, q):
@@ -580,6 +560,33 @@ class Handler(BaseHTTPRequestHandler):
     def get_api_profile(self, q):
         c = get_campaign(self.root, q.get("c"))
         return {"text": c.profile.read_text(encoding="utf-8") if c.profile.exists() else ""}
+
+    # ---------- Mail Send Center GET api ----------
+    def get_api_mail_overview(self, q):
+        c = get_campaign(self.root, q.get("c"))
+        return MAIL_MGR.get_overview_and_history(c)
+
+    def get_api_mail_account(self, q):
+        c = get_campaign(self.root, q.get("c"))
+        return mail_mod.get_mail_account_view(c)
+
+    def get_api_mail_queue(self, q):
+        c = get_campaign(self.root, q.get("c"))
+        kind = (q.get("kind") or "cold").strip().lower()
+        try:
+            return mail_mod.get_mail_queue(c, kind=kind)
+        except ValueError as e:
+            raise ApiError(400, str(e))
+
+    def get_api_mail_preview(self, q):
+        c = get_campaign(self.root, q.get("c"))
+        name = (q.get("name") or "").strip()
+        if not DRAFT_RE.match(name) or ".." in name:
+            raise ApiError(400, "草稿文件名无效")
+        try:
+            return mail_mod.preview_draft_email(c, name)
+        except FileNotFoundError as e:
+            raise ApiError(404, str(e))
 
     def get_api_export(self, q):
         c = get_campaign(self.root, q.get("c"))
@@ -720,14 +727,14 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(409, f"该目录下存在已迁移备份“{name}”（只读保护），正式项目位于：{mig}")
         c = Campaign(self.root / name)
         c.ensure()
-        if not c.profile.exists():
-            shutil.copy(SKILL_DIR / "templates" / "profile.md", c.profile)
+        wb_mod.init_profile_if_missing(c)
         return {"ok": True, "name": name, "campaigns": campaigns(self.root)}
 
     def post_api_lead(self, q):
         c = get_campaign(self.root, q.get("c"), writable=True)
         data = self.body_json()
         lid, changes = data.get("id"), data.get("changes") or {}
+        resolve_hold = bool(data.get("resolve_hold"))
         rows = c.load()
         row = next((r for r in rows if r["id"] == lid), None)
         if not row:
@@ -736,11 +743,12 @@ class Handler(BaseHTTPRequestHandler):
         if validated.get("status") == "unsubscribed" or validated.get("reply_intent") == "unsubscribe":
             validated.setdefault("status", "unsubscribed")
         row.update(validated)
-        if "status" in validated and "notes" not in validated:
+        if resolve_hold or ("status" in validated and "notes" not in validated):
             clear_contact_hold(row)
         leads_mod.apply_manual_restriction(c, row)
         row["updated_at"] = now()
         c.save(rows)
+        row["_contact_hold"] = has_contact_hold(row)
         return row
 
     def post_api_lead_add(self, q):
@@ -878,7 +886,15 @@ class Handler(BaseHTTPRequestHandler):
         in_reply_to = str(data.get("in_reply_to") or "").strip()
 
         rows = c.load()
-        lead = next((r for r in rows if r["id"] == lead_id), None) if lead_id else None
+        leads_map = {r["id"]: r for r in rows}
+        lead, related_leads = send_mod.find_related_leads({"lead_id": lead_id}, to, leads_map)
+        for rel in related_leads:
+            rel_st = normalize_status(rel.get("status", ""))[0]
+            rel_hold = has_contact_hold(rel)
+            if rel_st == "unsubscribed":
+                raise ApiError(400, f"关联客户 ({rel['id']}) 状态为“已退订”，受退订保护，不能创建发信草稿")
+            if rel_hold:
+                raise ApiError(400, f"关联客户 ({rel['id']}) 处于暂停联系待核实状态（{rel_hold}），请先在详情中核实后再建稿")
         lead_st = normalize_status(lead.get("status", ""))[0] if lead else ""
         hold = has_contact_hold(lead) if lead else ""
         if lead and lead_st in ("unsubscribed", "bounced"):
@@ -890,6 +906,13 @@ class Handler(BaseHTTPRequestHandler):
             lead_addrs = parse_email_tokens(lead["emails"], allow_domains=False)[0]
             active = [e for e in lead_addrs if not is_suppressed(e, supp_set)]
             to = active[0] if active else (lead_addrs[0] if lead_addrs else "")
+        if to:
+            _, rel_after_to = send_mod.find_related_leads({"lead_id": lead_id}, to, leads_map)
+            for rel in rel_after_to:
+                if has_contact_hold(rel):
+                    raise ApiError(400, f"关联客户 ({rel['id']}) 处于暂停联系待核实状态（{has_contact_hold(rel)}），不能创建草稿")
+                if normalize_status(rel.get("status", ""))[0] == "unsubscribed":
+                    raise ApiError(400, f"关联客户 ({rel['id']}) 已退订，不能创建发信草稿")
         if to and send_mod.is_suppressed(to, c.suppressed()):
             raise ApiError(400, f"收件邮箱 {to} 已在退订/黑名单中，不能创建发信草稿")
 
@@ -1052,23 +1075,126 @@ class Handler(BaseHTTPRequestHandler):
     def post_api_unsuppress(self, q):
         c = get_campaign(self.root, q.get("c"), writable=True)
         raw_item = str(self.body_json().get("item", "")).strip()
-        valid, _ = parse_email_tokens(raw_item, allow_domains=True)
-        targets = {raw_item.lower()} | set(valid)
-        if raw_item.startswith("@"):
-            targets.add(raw_item[1:].lower())
-        lines = c.suppression.read_text(encoding="utf-8").splitlines() if c.suppression.exists() else []
-        kept = []
-        for l in lines:
-            s = l.strip()
-            if not s or s.startswith("#"):
-                kept.append(l)
-                continue
-            lv, _ = parse_email_tokens(s, allow_domains=True)
-            if s.lower() in targets or (len(lv) == 1 and lv[0] in targets):
-                continue
-            kept.append(l)
-        c.suppression.write_text("\n".join(kept) + "\n", encoding="utf-8")
-        return {"ok": True}
+        if not raw_item:
+            raise ApiError(400, "缺少要移除的邮箱或域名")
+        res = c.remove_suppression(raw_item)
+        return {"ok": True, **res}
+
+    # ---------- Mail Send Center POST api ----------
+    def post_api_mail_account(self, q):
+        c = get_campaign(self.root, q.get("c"), writable=True)
+        try:
+            return mail_mod.save_mail_account(c, self.body_json())
+        except ValueError as e:
+            raise ApiError(400, str(e))
+
+    def post_api_mail_test_smtp(self, q):
+        c = get_campaign(self.root, q.get("c"), writable=True)
+        try:
+            return mail_mod.test_smtp_connection(c)
+        except ValueError as e:
+            raise ApiError(400, str(e))
+
+    def post_api_mail_test_imap(self, q):
+        c = get_campaign(self.root, q.get("c"), writable=True)
+        try:
+            return mail_mod.test_imap_connection(c)
+        except ValueError as e:
+            raise ApiError(400, str(e))
+
+    def post_api_mail_draft_update(self, q):
+        c = get_campaign(self.root, q.get("c"), writable=True)
+        data = self.body_json()
+        name = str(data.get("name") or "").strip()
+        if not DRAFT_RE.match(name) or ".." in name:
+            raise ApiError(400, "草稿文件名无效")
+        try:
+            return mail_mod.update_draft_fields(
+                c, name,
+                to=data.get("to") if "to" in data else None,
+                subject=data.get("subject") if "subject" in data else None,
+                body=data.get("body") if "body" in data else None,
+                signature=data.get("signature") if "signature" in data else None,
+            )
+        except FileNotFoundError as e:
+            raise ApiError(404, str(e))
+
+    def post_api_mail_test_send(self, q):
+        c = get_campaign(self.root, q.get("c"), writable=True)
+        name = str(self.body_json().get("name") or "").strip()
+        if not DRAFT_RE.match(name) or ".." in name:
+            raise ApiError(400, "草稿文件名无效")
+        try:
+            return mail_mod.send_test_email_to_self(c, name, write_lock=LOCK)
+        except FileNotFoundError as e:
+            raise ApiError(404, str(e))
+        except (ValueError, RuntimeError) as e:
+            raise ApiError(400, str(e))
+
+    def post_api_mail_prepare_confirm(self, q):
+        c = get_campaign(self.root, q.get("c"), writable=True)
+        data = self.body_json()
+        try:
+            return MAIL_MGR.prepare_confirmation(
+                c,
+                kind=str(data.get("kind") or "cold").strip().lower(),
+                selected_names=list(data.get("selected_names") or []),
+                risk_ack_names=list(data.get("risk_ack_names") or []),
+                scheduled_at=str(data.get("scheduled_at") or "").strip(),
+            )
+        except ValueError as e:
+            raise ApiError(400, str(e))
+
+    def post_api_mail_cancel_confirm(self, q):
+        get_campaign(self.root, q.get("c"))
+        tok = str(self.body_json().get("confirm_token") or "").strip()
+        return MAIL_MGR.cancel_confirmation(tok)
+
+    def post_api_mail_confirm_send(self, q):
+        c = get_campaign(self.root, q.get("c"), writable=True)
+        data = self.body_json()
+        tok = str(data.get("confirm_token") or "").strip()
+        sched = data.get("scheduled_at") if "scheduled_at" in data else None
+        try:
+            return MAIL_MGR.confirm_and_start_send(c, tok, scheduled_at_override=sched)
+        except ValueError as e:
+            raise ApiError(400, str(e))
+
+    def post_api_mail_job_control(self, q):
+        c = get_campaign(self.root, q.get("c"), writable=True)
+        data = self.body_json()
+        jid = str(data.get("job_id") or "").strip()
+        action = str(data.get("action") or "").strip()
+        try:
+            return MAIL_MGR.control_job(c, jid, action)
+        except LookupError as e:
+            raise ApiError(404, str(e))
+        except ValueError as e:
+            raise ApiError(400, str(e))
+
+    def post_api_mail_mark_external(self, q):
+        c = get_campaign(self.root, q.get("c"), writable=True)
+        name = str(self.body_json().get("name") or "").strip()
+        if not DRAFT_RE.match(name) or ".." in name:
+            raise ApiError(400, "草稿文件名无效")
+        try:
+            return mail_mod.mark_draft_sent_externally(c, name, write_lock=LOCK)
+        except FileNotFoundError as e:
+            raise ApiError(404, str(e))
+        except ValueError as e:
+            raise ApiError(400, str(e))
+
+    def post_api_mail_resolve_uncertain(self, q):
+        c = get_campaign(self.root, q.get("c"), writable=True)
+        data = self.body_json()
+        iid = str(data.get("item_id") or "").strip()
+        res = str(data.get("resolution") or "").strip()
+        try:
+            return mail_mod.resolve_uncertain_delivery(c, iid, res, write_lock=LOCK)
+        except LookupError as e:
+            raise ApiError(404, str(e))
+        except ValueError as e:
+            raise ApiError(400, str(e))
 
     def post_api_ai_settings(self, q):
         wb_mod.save_ai_settings(self.body_json())
@@ -1109,7 +1235,7 @@ class Handler(BaseHTTPRequestHandler):
             idx += 1
         c = Campaign(self.root / name)
         c.ensure()
-        wb_mod.sync_profile_from_inputs(c, body)
+        wb_mod.init_profile_if_missing(c, body)
         try:
             task = TASK_MGR.start_task(c, "find_leads", body)
         except (ValueError, RuntimeError) as e:

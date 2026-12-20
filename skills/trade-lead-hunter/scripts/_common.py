@@ -22,10 +22,10 @@ SKILL_DIR = Path(__file__).resolve().parent.parent
 
 FIELDS = [
     "id", "company", "website", "domain", "country", "city", "address", "category",
-    "description", "emails", "email_check", "email_check_detail", "phones", "whatsapp",
+    "description", "emails", "email_source", "email_check", "email_check_detail", "phones", "whatsapp",
     "linkedin", "facebook", "instagram", "twitter", "youtube", "tiktok", "contact_page",
     "contact_name", "contact_role", "rating", "reviews", "source", "source_url",
-    "score", "grade", "score_reason", "hook", "status", "reply_intent", "reply_summary",
+    "score", "grade", "score_reason", "hook", "status", "hold_reason", "reply_intent", "reply_summary",
     "verified", "notes", "created_at", "updated_at",
 ]
 
@@ -325,32 +325,39 @@ def parse_email_tokens(raw: str, allow_domains: bool = False) -> tuple[list[str]
 
 
 def has_contact_hold(row: dict) -> str:
-    reasons = CONTACT_HOLD_RE.findall(row.get("notes") or "")
-    return "；".join(reasons)
+    dedicated = (row.get("hold_reason") or "").strip()
+    legacy = CONTACT_HOLD_RE.findall(row.get("notes") or "")
+    parts = ([dedicated] if dedicated else []) + [x for x in legacy if x and x not in dedicated]
+    return "；".join(parts)
 
 
 def add_contact_hold(row: dict, reason: str) -> bool:
     clean_reason = (reason or "").replace("]", ")").strip()
     if not clean_reason:
         return False
-    tag = f"[暂停发信待核实: {clean_reason}]"
-    cur = row.get("notes") or ""
-    if tag in cur:
+    cur = (row.get("hold_reason") or "").strip()
+    existing_items = [x.strip() for x in cur.split("；") if x.strip()]
+    if clean_reason in existing_items:
         return False
-    row["notes"] = f"{cur} | {tag}" if cur else tag
+    existing_items.append(clean_reason)
+    row["hold_reason"] = "；".join(existing_items)
     return True
 
 
 def clear_contact_hold(row: dict) -> bool:
+    changed = False
+    if (row.get("hold_reason") or "").strip():
+        row["hold_reason"] = ""
+        changed = True
     cur = row.get("notes") or ""
-    if not CONTACT_HOLD_RE.search(cur):
-        return False
-    parts = [p.strip() for p in cur.split("|")]
-    kept = [p for p in parts if p and not CONTACT_HOLD_RE.fullmatch(p)]
-    cleaned = " | ".join(CONTACT_HOLD_RE.sub("", p).strip() for p in kept)
-    cleaned = re.sub(r"\s*\|\s*\|\s*", " | ", cleaned).strip(" |")
-    row["notes"] = cleaned
-    return True
+    if CONTACT_HOLD_RE.search(cur):
+        parts = [p.strip() for p in cur.split("|")]
+        kept = [p for p in parts if p and not CONTACT_HOLD_RE.fullmatch(p)]
+        cleaned = " | ".join(CONTACT_HOLD_RE.sub("", p).strip() for p in kept)
+        cleaned = re.sub(r"\s*\|\s*\|\s*", " | ", cleaned).strip(" |")
+        row["notes"] = cleaned
+        changed = True
+    return changed
 
 
 # ---- Unified user configuration & data directory ----
@@ -519,7 +526,15 @@ class Campaign:
         self.replies_csv = self.dir / "replies.csv"
         self.replies_dir = self.dir / "replies"
 
+    def check_writable(self) -> None:
+        if self.stale_backup_target:
+            sys.exit(
+                f"当前路径是已迁移项目的旧备份副本：{self.dir}\n"
+                f"禁止静默写入备份，请改用正式项目目录：{self.stale_backup_target}"
+            )
+
     def ensure(self) -> None:
+        self.check_writable()
         for d in (self.dir, self.pages, self.drafts, self.sent_dir):
             d.mkdir(parents=True, exist_ok=True)
         if not self.leads_csv.exists():
@@ -530,11 +545,7 @@ class Campaign:
             )
 
     def require(self) -> None:
-        if self.stale_backup_target:
-            sys.exit(
-                f"当前路径是已迁移项目的旧备份副本：{self.dir}\n"
-                f"请改用迁移后的正式项目目录：{self.stale_backup_target}"
-            )
+        self.check_writable()
         if not self.leads_csv.exists():
             sys.exit(f"Campaign not initialised: {self.dir}\nRun: leads.py init \"{self.dir}\"")
 
@@ -550,6 +561,7 @@ class Campaign:
         return rows
 
     def save(self, rows: list[dict]) -> None:
+        self.check_writable()
         self.dir.mkdir(parents=True, exist_ok=True)
         extra = sorted({
             k for r in rows for k in r
@@ -608,6 +620,59 @@ class Campaign:
     def add_suppression(self, *addrs: str) -> list[str]:
         """Write email(s) or @domain(s) to suppression.txt immediately as an independent block."""
         return self.add_suppression_detailed(*addrs)["added"]
+
+    def remove_suppression(self, raw_item: str) -> dict:
+        """Remove specific email/@domain while preserving any other addresses sharing a legacy multi-address line."""
+        self.check_writable()
+        item_s = (raw_item or "").strip()
+        if not item_s:
+            return {"removed": [], "still_protected_neighbors": []}
+        valid, _ = parse_email_tokens(item_s, allow_domains=True)
+        targets = {item_s.lower()} | set(valid)
+        if item_s.startswith("@"):
+            targets.add(item_s[1:].lower())
+        elif "." in item_s and "@" not in item_s:
+            targets.add("@" + item_s.lower())
+
+        lines = self.suppression.read_text(encoding="utf-8").splitlines() if self.suppression.exists() else []
+        kept: list[str] = []
+        removed: list[str] = []
+        neighbors_preserved: list[str] = []
+        stamp = today()
+
+        for l in lines:
+            s = l.strip()
+            if not s or s.startswith("#"):
+                kept.append(l)
+                continue
+            lv, _ = parse_email_tokens(s, allow_domains=True)
+            if not lv:
+                if s.lower() in targets:
+                    removed.append(s.lower())
+                    continue
+                kept.append(l)
+                continue
+            hit = [v for v in lv if v in targets or (v.startswith("@") and v[1:] in targets)]
+            if not hit and s.lower() not in targets:
+                kept.append(l)
+                continue
+            removed.extend(hit or [s.lower()])
+            remain = [v for v in lv if v not in hit]
+            if remain:
+                kept.append(f"# [部分解除原记录留存 {stamp}] {s}")
+                for r_addr in remain:
+                    kept.append(r_addr)
+                    if r_addr not in neighbors_preserved:
+                        neighbors_preserved.append(r_addr)
+
+        if self.suppression.exists() or removed:
+            self.ensure()
+            self.suppression.write_text("\n".join(kept) + "\n", encoding="utf-8")
+        after_supp = self.suppressed()
+        for nb in neighbors_preserved:
+            if nb not in after_supp:
+                self.add_suppression(nb)
+        return {"removed": sorted(set(removed)), "still_protected_neighbors": neighbors_preserved}
 
 
 def audit_suppression_file(c: Campaign, apply: bool = False) -> dict:
@@ -691,7 +756,7 @@ def merge_lead(
     was_email_only_restrict = bool(old_emails) and all(is_suppressed(e, supp) for e in old_emails)
 
     for k, v in new.items():
-        if k in ("id", "created_at", "status") or str(k).startswith("_") or v is None:
+        if k in ("id", "created_at", "status", "hold_reason") or str(k).startswith("_") or v is None:
             continue
         v = str(v).strip()
         if not v:
@@ -792,6 +857,10 @@ def merge_lead(
             if old_st != new_st:
                 existing["status"] = new_st
                 changed = True
+
+    if new.get("hold_reason"):
+        if add_contact_hold(existing, str(new["hold_reason"])):
+            changed = True
 
     if changed:
         existing["updated_at"] = now()

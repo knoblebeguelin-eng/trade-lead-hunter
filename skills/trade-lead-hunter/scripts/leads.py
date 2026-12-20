@@ -35,7 +35,7 @@ from _common import (EMAIL_CHECKS, FIELDS, REPLY_INTENTS, SKILL_DIR, STATUSES,  
                      parse_email_tokens, safe_score_float, set_data_root,
                      split_list, upsert)
 
-LEAD_ARGS = [f for f in FIELDS if f not in ("id", "domain", "created_at", "updated_at")]
+LEAD_ARGS = [f for f in FIELDS if f not in ("id", "domain", "hold_reason", "email_source", "created_at", "updated_at")]
 
 
 def cmd_root(a):
@@ -567,8 +567,8 @@ def cmd_update(a):
             sys.exit(f"Bad --set item (need key=value): {item}")
         k, v = item.split("=", 1)
         k = k.strip()
-        if k not in FIELDS or k in ("id", "created_at"):
-            sys.exit(f"Unknown/readonly field: {k}. Fields: {', '.join(FIELDS)}")
+        if k not in FIELDS or k in ("id", "created_at", "hold_reason"):
+            sys.exit(f"Unknown/readonly field: {k} (use --clear-hold to resolve a pause hold).")
         if k == "emails" and v:
             valid_e, invalid_e = parse_email_tokens(v, allow_domains=False)
             if invalid_e:
@@ -605,7 +605,7 @@ def cmd_update(a):
         else:
             pairs_local = pairs
         r.update(pairs_local)
-        if "status" in pairs and "notes" not in pairs:
+        if getattr(a, "clear_hold", False) or ("status" in pairs and "notes" not in pairs):
             clear_contact_hold(r)
         apply_manual_restriction(c, r)
         r["updated_at"] = now()
@@ -703,7 +703,7 @@ def cmd_delete(a):
 
 def cmd_suppress(a):
     c = Campaign(a.campaign)
-    c.ensure()
+    c.require()
     detail = c.add_suppression_detailed(*a.items)
     if detail["invalid"] or not detail["valid"]:
         bad = ", ".join(detail["invalid"]) if detail["invalid"] else "(empty)"
@@ -732,6 +732,14 @@ def cmd_suppress(a):
                 r["notes"] = (r["notes"] + " | " + tag) if r.get("notes") else tag
             r["updated_at"] = now()
     c.save(rows)
+
+
+def cmd_unsuppress(a):
+    c = Campaign(a.campaign)
+    c.require()
+    for item in a.items:
+        res = c.remove_suppression(item)
+        print(json.dumps(res, ensure_ascii=False))
 
 
 def cmd_sync_suppression(a):
@@ -763,6 +771,7 @@ def main():
     s = sub.add_parser("update"); s.add_argument("campaign"); s.add_argument("ids", nargs="+")
     s.add_argument("--set", nargs="+", required=True, metavar="KEY=VALUE")
     s.add_argument("--append-notes", action="store_true", help="append to notes instead of replacing")
+    s.add_argument("--clear-hold", action="store_true", help="clear contact pause hold after human review")
     s.set_defaults(fn=cmd_update)
 
     s = sub.add_parser("list"); s.add_argument("campaign")
@@ -784,6 +793,9 @@ def main():
     s = sub.add_parser("suppress"); s.add_argument("campaign"); s.add_argument("items", nargs="+")
     s.add_argument("--bounced", action="store_true", help="mark matching leads as bounced")
     s.set_defaults(fn=cmd_suppress)
+
+    s = sub.add_parser("unsuppress"); s.add_argument("campaign"); s.add_argument("items", nargs="+")
+    s.set_defaults(fn=cmd_unsuppress)
 
     s = sub.add_parser("sync-suppression"); s.add_argument("campaign")
     s.add_argument("--repair-file", action="store_true", help="preview or repair abnormal entries in suppression.txt")
