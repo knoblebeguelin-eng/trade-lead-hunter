@@ -150,6 +150,7 @@ const MSG_CN = [
   [/^missing 'subject'$/, "缺少主题 subject"],
   [/^lead_id '(.*)' not found in leads.csv$/, "客户库里找不到 lead_id：$1"],
   [/^lead status is '(.*)'$/, (m,s)=>`客户状态为“${ST[s]||s}”，受保护不发送`],
+  [/^lead is paused pending review \((.*)\)$/, "客户已暂停联系待人工核对（$1）"],
   [/^lead has unrecognized status '(.*)' \(paused until reviewed\)$/, "客户状态“$1”无法识别，已暂停进入联系队列，请先核实修改"],
   [/^demo project is preview-only.*$/, "虚构示例项目仅允许本地预览，禁止实际发信"],
   [/^demo placeholder domain \(\.example\): (.*)$/, "示例占位域名（.example，不可实际投递）：$1"],
@@ -230,6 +231,24 @@ async function init(selectCamp){
 
 function renderBanners(){
   const html = [];
+  const formalTarget = CAMP && META && META.migrated_backups ? META.migrated_backups[CAMP] : "";
+  if(formalTarget){
+    html.push(`<div class="legacybar" style="background:#fef2f2;border-color:#fecaca;color:#991b1b">
+      <span>🔒 <b>当前查看的是已迁移项目的旧备份（只读保护，禁止修改）</b>：正式项目位于 <code>${esc(formalTarget)}</code></span>
+      <div style="display:flex;gap:6px">
+        <button class="btn pri" id="btn_go_formal">👉 打开正式项目</button>
+        <button class="btn" id="btn_cmp_bkp">🔍 对比两边退订记录</button>
+      </div>
+    </div>`);
+  }
+  const unsynced = (META && META.unsynced_backups) || [];
+  if(!formalTarget && unsynced.length){
+    const u = unsynced[0];
+    html.push(`<div class="legacybar">
+      <span>⚠️ 检测到项目 <b>${esc(u.name)}</b> 的旧备份（<code>${esc(u.backup_dir)}</code>）存在尚未同步至正式目录的退订或客户修改记录。</span>
+      <div style="display:flex;gap:6px"><button class="btn pri" id="btn_sync_unsynced">🔍 对比退订记录并合并</button></div>
+    </div>`);
+  }
   if(CAMP && (META.demo_campaigns||[]).includes(CAMP)){
     html.push(`<div class="demobar">
       <span>🧪 <b>当前为虚构示例项目</b>：所有公司名称（<code>.example</code> 域名）、询盘与状态均为演示数据，仅允许预览，禁止实际发信。</span>
@@ -247,6 +266,12 @@ function renderBanners(){
     </div>`);
   }
   $("#banners").innerHTML = html.join("");
+  if($("#btn_go_formal")) $("#btn_go_formal").onclick = async()=>{
+    const r = await api("/api/root/switch", {path:formalTarget});
+    toast("已切换至正式项目目录"); await init(r.selected);
+  };
+  if($("#btn_cmp_bkp")) $("#btn_cmp_bkp").onclick = ()=>openBackupCompareDrawer(campPath(), formalTarget);
+  if($("#btn_sync_unsynced")) $("#btn_sync_unsynced").onclick = ()=>openBackupCompareDrawer(unsynced[0].backup_dir, unsynced[0].target_dir);
   if($("#btn_rst_demo")) $("#btn_rst_demo").onclick = async()=>{
     const pre = await api("/api/demo/reset", {name:CAMP, confirm:false});
     const c = pre.counts || {};
@@ -325,7 +350,15 @@ function openDataDirDrawer(){
   $("#dd_open").onclick = async()=>{ try{ await api("/api/root/open", {}); toast("已在资源管理器打开") }catch(e){ toast(e.message) } };
   if($("#dd_opencamp")) $("#dd_opencamp").onclick = async()=>{ try{ await api("/api/root/open", {campaign:CAMP}); toast("已打开项目文件夹") }catch(e){ toast(e.message) } };
   $("#dd_switch").onclick = async()=>{
-    try{ const r = await api("/api/root/switch", {path:$("#dd_path").value}); toast("已切换默认数据目录"); closeDrawer(); await init(r.selected) }catch(e){ toast(e.message) }
+    try{
+      const r = await api("/api/root/switch", {path:$("#dd_path").value});
+      if(r.redirected_from_backup){
+        alert(`您选择的是已迁移项目的旧备份：\n${r.redirected_from_backup}\n\n为防止误改旧副本，已自动为您打开正式项目目录：\n${r.formal_target}`);
+      } else {
+        toast("已切换默认数据目录");
+      }
+      closeDrawer(); await init(r.selected);
+    }catch(e){ toast(e.message) }
   };
   document.querySelectorAll("button[data-imp]").forEach(b=>b.onclick=async()=>{
     closeDrawer(); await handleLegacyImport(b.dataset.imp);
@@ -333,6 +366,44 @@ function openDataDirDrawer(){
   document.querySelectorAll("button[data-sw]").forEach(b=>b.onclick=async()=>{
     const r = await api("/api/root/switch", {path:b.dataset.sw}); toast("已切换数据目录"); closeDrawer(); await init(r.selected);
   });
+}
+
+async function openBackupCompareDrawer(backupDir, targetDir){
+  try{
+    const d = await api(`/api/root/compare_backup?backup=${encodeURIComponent(backupDir)}&target=${encodeURIComponent(targetDir||"")}`);
+    const bSupp = d.backup_only_suppressions || [];
+    const tSupp = d.target_only_suppressions || [];
+    const bLeads = d.backup_only_restricted_leads || [];
+    const newLeads = d.backup_only_leads || [];
+    openDrawer("旧备份与正式项目退订对比核对", `
+      <p class="muted small">对比已迁移的旧备份与正式项目，安全同步退订/退信限制，同时完整保留旧备份目录不删除。</p>
+      <div class="kv">
+        <b>旧备份路径</b><div><code>${esc(d.backup_dir)}</code></div>
+        <b>正式项目路径</b><div><code>${esc(d.target_dir)}</code></div>
+      </div>
+      <h3>1. 旧备份中独有的退订黑名单记录（${bSupp.length}）</h3>
+      ${bSupp.length?`<ul>${bSupp.map(x=>`<li><code>${esc(x)}</code></li>`).join("")}</ul>`:`<p class="muted small">无（两边一致或正式项目已包含）</p>`}
+      <h3>2. 正式项目中独有的退订黑名单记录（${tSupp.length}）</h3>
+      ${tSupp.length?`<ul>${tSupp.map(x=>`<li><code>${esc(x)}</code></li>`).join("")}</ul>`:`<p class="muted small">无</p>`}
+      <h3>3. 旧备份中标为退订/退信、但正式项目仍可联系的客户（${bLeads.length}）</h3>
+      ${bLeads.length?`<ul>${bLeads.map(x=>`<li><b>${esc(x.company||x.id)}</b>（<code>${esc(x.emails)}</code>）：旧备份为 <b>${esc(ST[x.backup_status]||x.backup_status)}</b>，正式项目为 <b>${esc(ST[x.target_status]||x.target_status)}</b></li>`).join("")}</ul>`:`<p class="muted small">无冲突</p>`}
+      <h3>4. 仅存在于旧备份中的新增客户（${newLeads.length}）</h3>
+      ${newLeads.length?`<ul>${newLeads.map(x=>`<li><b>${esc(x.company||x.id)}</b>（<code>${esc(x.emails)}</code>）</li>`).join("")}</ul>`:`<p class="muted small">无</p>`}
+      <div class="toolbar" style="margin-top:14px">
+        <button class="btn pri" id="bm_supp">✅ 合并退订与退信限制到正式项目（保留备份）</button>
+        ${newLeads.length?`<button class="btn" id="bm_all">📥 同时合并退订限制与新增客户（保留备份）</button>`:""}
+      </div>`);
+    const doMerge = async(syncLeads)=>{
+      const res = await api("/api/root/merge_backup", {
+        backup_dir:d.backup_dir, target_dir:d.target_dir, sync_suppressions:true, sync_leads:syncLeads,
+      });
+      toast(`已合并到正式项目：新增限制 ${res.added_suppressions.length} 条，更新客户 ${res.updated_leads} 家（旧备份已完整保留）`);
+      const sw = await api("/api/root/switch", {path:d.target_dir});
+      closeDrawer(); await init(sw.selected);
+    };
+    $("#bm_supp").onclick = ()=>doMerge(false);
+    if($("#bm_all")) $("#bm_all").onclick = ()=>doMerge(true);
+  }catch(e){ toast(e.message) }
 }
 
 function openAiPromptDrawer(){
@@ -530,7 +601,7 @@ function drawLeadsStage(){
     <td><b>${esc(r.company)}</b><div class="muted small">${esc(r.website)}</div></td>
     <td>${esc(r.country)}<div class="muted small">${esc(r.city)}</div></td><td class="small">${esc(r.category)}</td>
     <td class="small">${fmtEmails(r)}</td>
-    <td>${stTag(r.status)}<div style="margin-top:3px">${intentBadge(r.reply_intent)}</div></td>
+    <td>${stTag(r.status)}${r._contact_hold?`<div style="margin-top:3px"><span class="badge b-warn" title="${esc(r._contact_hold)}">⏸️ 待核实暂停</span></div>`:""}<div style="margin-top:3px">${intentBadge(r.reply_intent)}</div></td>
     <td class="small muted">${esc(r.updated_at)}</td></tr>`).join("") || `<tr><td colspan="9" class="empty">没有符合筛选条件的客户</td></tr>`;
   document.querySelectorAll("th[data-k]").forEach(th=>th.onclick=()=>{const k=th.dataset.k;SORT={k,d:SORT.k===k?-SORT.d:(k==="score"?-1:1)};drawLeadsStage()});
   $("#chk_all").checked = rows.length>0 && rows.every(r=>SELECTED.has(r.id));
@@ -707,6 +778,7 @@ async function openLead(id){
   openDrawer(r.company||r.id, `
     ${blocked?`<div class="errbox">🚫 该客户当前为<b>“${esc(ST[r.status])}”</b>状态，受联系黑名单保护，系统已禁止向其生成或发送开发信。</div>`
       :(blockedAddrs.length?`<div class="note">⚠️ 该公司有多个联系人，其中以下具体邮箱受退订/退信黑名单限制（不会向其发信）：<code>${esc(blockedAddrs.join(", "))}</code></div>`:"")}
+    ${r._contact_hold?`<div class="note">⏸️ <b>已暂停联系待人工核对</b>：${esc(r._contact_hold)}。<br>核实无误后，在下方选择正确的“状态”并点击“保存修改”即可解除暂停。</div>`:""}
     <div class="kv">${show.filter(k=>r[k]).map(k=>`<b>${FIELD_CN[k]||k}</b><div>${urlish.has(k)?link(r[k]):k==="source"?esc(SRC[r[k]]||r[k]):k==="verified"?esc(VER[r[k]]||r[k]):esc(r[k]).split(";").join("<br>")}</div>`).join("")}</div>
     <h3>基本资料与联系方式</h3>
     <div class="edit2">
@@ -950,24 +1022,60 @@ async function logView(){
 
 // ---------- 退订名单 ----------
 async function suppView(){
-  const list = await api(q("/api/suppression"));
+  const [list, preview] = await Promise.all([
+    api(q("/api/suppression")),
+    api(q("/api/suppression/repair_preview")),
+  ]);
+  const abn = preview.abnormal || [];
   $("#view").innerHTML = `
     <div class="panel"><h3>添加到退订 / 联系限制黑名单</h3>
       <div class="toolbar">
-        <input id="sitem" placeholder="邮箱，如 a@b.com；或整个域名，如 @b.com" style="min-width:320px">
+        <input id="sitem" placeholder="邮箱（支持中英文分隔或带姓名），或域名如 @example.de / example.de" style="min-width:340px">
         <button class="btn pri" id="sadd">添加</button>
         <button class="btn" id="ssync">🛡️ 补查已导入旧数据的退订与异常状态</button>
+        <button class="btn" id="srepair">🔧 修复异常限制记录预览${abn.length?` (${abn.length})`:""}</button>
       </div>
-      <p class="muted small">名单作为独立的联系限制生效：无论是否绑定客户编号、无论是开发信跟进还是人工回复草稿，名单内的邮箱和域名一律拦截。</p></div>
-    <div class="panel"><h3>当前黑名单（${list.length}）</h3>
-      ${list.map(i=>`<div style="display:flex;gap:10px;align-items:center;padding:4px 0;border-bottom:1px solid var(--line)"><span style="flex:1">${esc(i)}</span><button class="btn danger" data-i="${esc(i)}">解除限制</button></div>`).join("")||'<span class="muted">空</span>'}</div>`;
-  $("#sadd").onclick = async()=>{ try{ await api(q("/api/suppress"),{item:$("#sitem").value}); toast("已加入黑名单"); suppView() }catch(e){ toast(e.message) } };
+      <p class="muted small">名单作为独立的联系限制生效：域名统一保存为 <code>@域名</code> 格式；无论是否绑定客户编号、无论是开发信跟进还是人工回复草稿，名单内的邮箱和域名一律拦截。</p>
+      ${abn.length?`<div class="note">⚠️ 检测到 <code>suppression.txt</code> 中有 <b>${abn.length}</b> 行非标准记录（如中英文合并地址、带姓名尖括号或未加 @ 的裸域名）：
+        <ul style="margin:6px 0">${abn.map(a=>`<li>第 ${a.line} 行原记录：<code>${esc(a.original)}</code> → 建议修复为：${a.proposed.length?a.proposed.map(p=>`<code>${esc(p)}</code>`).join("、"):'<span class="err">（无效内容，将归档注释）</span>'}${a.invalid.length?`（无法解析部分：<code>${esc(a.invalid.join(", "))}</code>）`:""}</li>`).join("")}</ul>
+        <button class="btn pri" id="srepair_apply">✅ 确认规范化修复（原记录将作为注释保留在文件中供核对）</button>
+      </div>`:""}
+    </div>
+    <div class="panel"><h3>当前生效黑名单（${list.length}）</h3>
+      ${list.map(i=>`<div style="display:flex;gap:10px;align-items:center;padding:4px 0;border-bottom:1px solid var(--line)"><span style="flex:1"><code>${esc(i)}</code></span><button class="btn danger" data-i="${esc(i)}">解除限制</button></div>`).join("")||'<span class="muted">空</span>'}</div>`;
+  $("#sadd").onclick = async()=>{
+    try{
+      const r = await api(q("/api/suppress"), {item:$("#sitem").value});
+      const added = r.added || [];
+      const existed = r.already_present || [];
+      if(added.length) toast(`已写入黑名单：${added.join(", ")}`);
+      else toast(`记录已在黑名单中：${existed.join(", ")}`);
+      suppView();
+    }catch(e){ toast(e.message) }
+  };
   $("#ssync").onclick = async()=>{
-    const r = await api(q("/api/suppression/sync"), {});
-    toast(`补查完成：新写入限制邮箱 ${(r.newly_suppressed_emails||[]).length} 个，转换中文状态 ${r.normalized_status} 条，暂停未知状态 ${r.paused_unknown_status} 条`);
+    try{
+      const r = await api(q("/api/suppression/sync"), {});
+      toast(`补查完成：新写入限制 ${(r.newly_suppressed_emails||[]).length} 个，转换状态 ${r.normalized_status} 条，暂停待核实 ${(r.paused_unknown_status||0)+(r.ambiguous_multi_contact||0)} 条`);
+      suppView();
+    }catch(e){ toast(e.message) }
+  };
+  const runRepairModal = async()=>{
+    const pre = await api(q("/api/suppression/repair_preview"));
+    if(!(pre.abnormal||[]).length){ toast("当前退订黑名单格式全部规范，无需修复"); return; }
+    const msg = pre.abnormal.map(a=>`• 第 ${a.line} 行: ${a.original} -> ${a.proposed.join(", ")||"(无效项归档)"}`).join("\n");
+    if(!confirm(`检测到 ${pre.abnormal.length} 条非标准黑名单记录：\n\n${msg}\n\n确认按单个地址与 @域名 规范化保存？（所有原记录将作为 # 注释保留在 suppression.txt 中供您核对）`)) return;
+    const res = await api(q("/api/suppression/repair"), {apply:true});
+    toast(`已规范化修复 ${res.archived_originals} 行记录，原记录已保留在文件中供核对`);
     suppView();
   };
-  document.querySelectorAll("button[data-i]").forEach(b=>b.onclick=async()=>{ if(!confirm("确定解除该地址的退订限制？解除后可能再次给对方发信。")) return; await api(q("/api/unsuppress"),{item:b.dataset.i}); suppView() });
+  $("#srepair").onclick = runRepairModal;
+  if($("#srepair_apply")) $("#srepair_apply").onclick = async()=>{
+    const res = await api(q("/api/suppression/repair"), {apply:true});
+    toast(`已规范化修复 ${res.archived_originals} 行记录，原记录已保留在文件中供核对`);
+    suppView();
+  };
+  document.querySelectorAll("button[data-i]").forEach(b=>b.onclick=async()=>{ if(!confirm("确定解除该地址的退订限制？解除后可能再次给对方发信。")) return; try{ await api(q("/api/unsuppress"),{item:b.dataset.i}); suppView() }catch(e){ toast(e.message) } });
 }
 
 // ---------- 项目画像 ----------

@@ -28,9 +28,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (EMAIL_CHECKS, FIELDS, REPLY_INTENTS, SKILL_DIR, STATUSES,  # noqa: E402
-                     Campaign, get_data_root, int_range, is_suppressed, join_list,
-                     load_app_config, normalize_grade, normalize_score,
-                     normalize_status, now, safe_score_float, set_data_root,
+                     Campaign, add_contact_hold, audit_suppression_file,
+                     clear_contact_hold, get_data_root, has_contact_hold,
+                     int_range, is_suppressed, join_list, load_app_config,
+                     normalize_grade, normalize_score, normalize_status, now,
+                     parse_email_tokens, safe_score_float, set_data_root,
                      split_list, upsert)
 
 LEAD_ARGS = [f for f in FIELDS if f not in ("id", "domain", "created_at", "updated_at")]
@@ -67,6 +69,11 @@ def cmd_add(a):
     data = {k: getattr(a, k) for k in LEAD_ARGS if getattr(a, k, None)}
     if not data.get("company") and not data.get("website"):
         sys.exit("Need at least --company or --website")
+    if data.get("emails"):
+        valid_e, invalid_e = parse_email_tokens(data["emails"], allow_domains=False)
+        if invalid_e:
+            sys.exit(f"Invalid email address(es): {', '.join(invalid_e)}")
+        data["emails"] = join_list(valid_e)
     if data.get("status"):
         st_c, st_ok = normalize_status(data["status"])
         if not st_ok:
@@ -75,6 +82,31 @@ def cmd_add(a):
     lid, result = upsert(rows, data, overwrite=a.overwrite, campaign=c)
     c.save(rows)
     print(f"{result}: {lid}")
+
+
+def apply_manual_restriction(c: Campaign, row: dict) -> list[str]:
+    """Enforce suppression.txt consistently when a lead is edited to unsubscribed or bounced."""
+    st = normalize_status(row.get("status", ""))[0]
+    it = (row.get("reply_intent") or "").strip().lower()
+    is_unsub = (st == "unsubscribed" or it == "unsubscribe")
+    is_bounce = (st == "bounced" or it == "bounce")
+    if not (is_unsub or is_bounce):
+        return []
+    addrs = parse_email_tokens(row.get("emails", ""), allow_domains=False)[0]
+    if not addrs:
+        return []
+    if is_unsub:
+        return c.add_suppression(*addrs)
+    # Bounce: suppress single known address; if multiple contacts exist, suppress single remaining active or pause
+    if len(addrs) == 1:
+        return c.add_suppression(addrs[0])
+    supp = c.suppressed()
+    active = [e for e in addrs if not is_suppressed(e, supp)]
+    if len(active) == 1:
+        return c.add_suppression(active[0])
+    if len(active) > 1:
+        add_contact_hold(row, "多联系人客户被标记为退信，请在退订/黑名单中指定具体退信邮箱")
+    return []
 
 
 ALIASES = {
@@ -229,6 +261,9 @@ def parse_import_text(
             target = mapping.get(h, "")
             if target in FIELDS and target not in ("id", "created_at", "updated_at") and val:
                 norm[target] = (norm[target] + ";" + val) if target in norm else val
+        overflow = [v.strip() for v in vals[len(headers):] if str(v).strip()]
+        if overflow:
+            norm["_overflow_cols"] = overflow
         records.append((row_idx, raw_dict, norm))
     preview = [{"row": rnum, "raw": raw, "mapped": mp} for rnum, raw, mp in records[:3]]
     return {"format": "csv", "delimiter_name": delim_name, "headers": headers, "mapping": mapping,
@@ -245,11 +280,30 @@ def import_parsed_records(
     }
     for row_num, raw_dict, norm in parsed["records"]:
         rec = dict(norm)
+        overflow = rec.pop("_overflow_cols", None) or []
         if default_source and not rec.get("source"):
             rec["source"] = default_source
         if default_country and not rec.get("country"):
             rec["country"] = default_country
         sample = " | ".join(f"{k}={v}" for k, v in list(raw_dict.items())[:4] if v)[:120]
+        if overflow:
+            overflow_restrict = any(
+                normalize_status(x)[1] and normalize_status(x)[0] in ("unsubscribed", "bounced")
+                for x in overflow
+            )
+            if overflow_restrict:
+                stats["skipped"] += 1
+                stats["failed_rows"].append({
+                    "row": row_num,
+                    "reason": f"第 {row_num} 行列数超出表头（可能含未加引号的英文逗号），导致退订/退信列错位（多余列：{', '.join(overflow)}）",
+                    "sample": sample,
+                })
+                continue
+            stats["warnings"].append({
+                "row": row_num,
+                "reason": f"第 {row_num} 行列数超出表头（多余内容：{', '.join(overflow)}），请核对是否含未加引号的逗号",
+                "sample": sample,
+            })
         if not rec.get("company") and not rec.get("website"):
             stats["skipped"] += 1
             stats["failed_rows"].append({
@@ -259,23 +313,48 @@ def import_parsed_records(
             })
             continue
 
-        # Validate & normalize status (pause row as 'skip' if status is unknown!)
+        # 1) Validate & normalize status first so we know if this row is a restriction/pause row
+        unknown_st = ""
         if rec.get("status"):
             raw_st = rec["status"]
             st_canon, st_ok = normalize_status(raw_st)
             if st_ok:
                 rec["status"] = st_canon
             else:
+                unknown_st = raw_st
                 rec["status"] = "skip"
+                rec["_force_pause_reason"] = f"导入未知状态“{raw_st}”"
                 note = f"原导入状态待核实({raw_st})"
                 rec["notes"] = (rec["notes"] + " | " + note) if rec.get("notes") else note
+
+        # 2) Shared email parsing & validation (handles Chinese '；', '，', display names 'Alice <a@b.de>')
+        is_restrict_row = (
+            rec.get("status") in ("unsubscribed", "bounced")
+            or rec.get("reply_intent") in ("unsubscribe", "bounce")
+        )
+        if rec.get("emails"):
+            raw_emails = rec["emails"]
+            valid_e, invalid_e = parse_email_tokens(raw_emails, allow_domains=False)
+            if invalid_e and not valid_e and is_restrict_row:
+                stats["skipped"] += 1
+                stats["failed_rows"].append({
+                    "row": row_num,
+                    "reason": f"第 {row_num} 行：退订/退信记录中的邮箱“{raw_emails}”格式无效，未写入限制名单",
+                    "sample": sample,
+                })
+                continue
+            rec["emails"] = join_list(valid_e)
+            if invalid_e:
                 stats["warnings"].append({
                     "row": row_num,
-                    "reason": f"未知状态“{raw_st}”，已暂设为“不合适(skip)”暂停联系，请人工确认",
+                    "reason": (
+                        f"第 {row_num} 行：无法解析邮箱“{', '.join(invalid_e)}”，已忽略"
+                        + ("（同行其余有效邮箱已正常处理）" if valid_e else "")
+                    ),
                     "sample": sample,
                 })
 
-        # Validate & normalize score (e.g. "85分" -> "85"; non-numeric -> "" + row warning)
+        # 3) Validate & normalize score (e.g. "85分" -> "85"; non-numeric -> "" + row warning)
         if rec.get("score"):
             raw_sc = rec["score"]
             sc_canon, sc_ok = normalize_score(raw_sc)
@@ -291,7 +370,7 @@ def import_parsed_records(
                     "sample": sample,
                 })
 
-        # Validate & normalize grade (e.g. "A级" -> "A")
+        # 4) Validate & normalize grade (e.g. "A级" -> "A")
         if rec.get("grade"):
             raw_gr = rec["grade"]
             gr_canon, gr_ok = normalize_grade(raw_gr)
@@ -306,23 +385,76 @@ def import_parsed_records(
                 })
 
         before_supp = set(campaign.suppressed()) if campaign is not None else set()
-        _, res = upsert(rows, rec, overwrite=overwrite, campaign=campaign)
+        lid, res = upsert(rows, rec, overwrite=overwrite, campaign=campaign)
         if campaign is not None:
             newly_supp = sorted(campaign.suppressed() - before_supp)
             for addr in newly_supp:
                 if addr not in stats["suppressed_emails"]:
                     stats["suppressed_emails"].append(addr)
+
+        # 5) Generate status/pause warnings strictly from the ACTUAL final written record
+        final_row = next((r for r in rows if r["id"] == lid), None)
+        merge_note = final_row.pop("_merge_status_note", "") if final_row else ""
+        if unknown_st and final_row is not None:
+            final_st = final_row.get("status") or "skip"
+            hold = has_contact_hold(final_row)
+            stats["warnings"].append({
+                "row": row_num,
+                "reason": (
+                    f"第 {row_num} 行：未知状态“{unknown_st}”，最终写入状态为“{final_st}”"
+                    f"且已暂停发信（{hold or '待人工核实'}）"
+                ),
+                "sample": sample,
+            })
+        elif merge_note:
+            stats["warnings"].append({
+                "row": row_num,
+                "reason": f"第 {row_num} 行：{merge_note}",
+                "sample": sample,
+            })
         stats[res] += 1
     return stats
 
 
+def _reply_restricted_senders_by_lead(c: Campaign) -> dict[str, set[str]]:
+    if not c.replies_csv.exists():
+        return {}
+    out: dict[str, set[str]] = {}
+    try:
+        with open(c.replies_csv, newline="", encoding="utf-8-sig") as f:
+            for r in csv.DictReader(f):
+                if r.get("intent") in ("unsubscribe", "bounce") and r.get("lead_id") and r.get("from_email"):
+                    valid_e, _ = parse_email_tokens(r["from_email"], allow_domains=False)
+                    if valid_e:
+                        out.setdefault(r["lead_id"], set()).update(valid_e)
+    except Exception:
+        pass
+    return out
+
+
 def backfill_suppression(c: Campaign) -> dict:
-    """Audit already-imported legacy leads: normalize Chinese statuses/scores and sync suppression.txt."""
+    """Audit already-imported legacy leads: normalize emails/statuses/scores and safely backfill suppression.txt."""
     c.require()
     rows = c.load()
-    summary = {"normalized_status": 0, "paused_unknown_status": 0, "normalized_score": 0,
-               "newly_suppressed_emails": [], "leads_marked_unsubscribed": 0}
+    reply_senders = _reply_restricted_senders_by_lead(c)
+    summary: dict = {
+        "normalized_status": 0, "paused_unknown_status": 0, "normalized_score": 0,
+        "normalized_emails": 0, "invalid_emails": [], "ambiguous_multi_contact": 0,
+        "newly_suppressed_emails": [], "leads_marked_unsubscribed": 0,
+        "abnormal_suppression_entries": [],
+    }
     for r in rows:
+        raw_em = (r.get("emails") or "").strip()
+        if raw_em:
+            valid_e, invalid_e = parse_email_tokens(raw_em, allow_domains=False)
+            norm_em = join_list(valid_e)
+            if norm_em != raw_em:
+                r["emails"] = norm_em
+                r["updated_at"] = now()
+                summary["normalized_emails"] += 1
+            if invalid_e:
+                summary["invalid_emails"].append({"id": r["id"], "invalid": invalid_e})
+
         raw_st = (r.get("status") or "").strip()
         if raw_st:
             st_c, st_ok = normalize_status(raw_st)
@@ -332,8 +464,7 @@ def backfill_suppression(c: Campaign) -> dict:
                 summary["normalized_status"] += 1
             elif not st_ok:
                 r["status"] = "skip"
-                note = f"历史未知状态已暂停({raw_st})"
-                r["notes"] = (r["notes"] + " | " + note) if r.get("notes") else note
+                add_contact_hold(r, f"历史未知状态“{raw_st}”")
                 r["updated_at"] = now()
                 summary["paused_unknown_status"] += 1
 
@@ -351,13 +482,30 @@ def backfill_suppression(c: Campaign) -> dict:
                 r["updated_at"] = now()
 
         if r.get("status") in ("unsubscribed", "bounced") or r.get("reply_intent") in ("unsubscribe", "bounce"):
-            if r.get("emails"):
-                added = c.add_suppression(r["emails"])
-                summary["newly_suppressed_emails"].extend(added)
+            addrs = parse_email_tokens(r.get("emails", ""), allow_domains=False)[0]
+            if addrs:
+                supp_cur = c.suppressed()
+                already_blocked = [e for e in addrs if is_suppressed(e, supp_cur)]
+                still_active = [e for e in addrs if not is_suppressed(e, supp_cur)]
+                if already_blocked and still_active:
+                    # Never expand a specific email's opt-out/bounce onto active colleagues!
+                    pass
+                elif not already_blocked and len(addrs) == 1:
+                    added = c.add_suppression(addrs[0])
+                    summary["newly_suppressed_emails"].extend(added)
+                elif not already_blocked and len(addrs) > 1:
+                    specific = [e for e in addrs if e in reply_senders.get(r["id"], set())]
+                    if specific:
+                        added = c.add_suppression(*specific)
+                        summary["newly_suppressed_emails"].extend(added)
+                    else:
+                        add_contact_hold(r, "历史退订/退信记录含多个联系人邮箱，请人工确认限制范围")
+                        r["updated_at"] = now()
+                        summary["ambiguous_multi_contact"] += 1
 
     supp = c.suppressed()
     for r in rows:
-        addrs = split_list(r.get("emails", ""))
+        addrs = parse_email_tokens(r.get("emails", ""), allow_domains=False)[0]
         if not addrs:
             continue
         blocked = [e for e in addrs if is_suppressed(e, supp)]
@@ -375,6 +523,7 @@ def backfill_suppression(c: Campaign) -> dict:
                     r["notes"] = (r["notes"] + " | " + tag) if r.get("notes") else tag
                 r["updated_at"] = now()
     c.save(rows)
+    summary["abnormal_suppression_entries"] = audit_suppression_file(c, apply=False)["abnormal"]
     return summary
 
 
@@ -420,6 +569,11 @@ def cmd_update(a):
         k = k.strip()
         if k not in FIELDS or k in ("id", "created_at"):
             sys.exit(f"Unknown/readonly field: {k}. Fields: {', '.join(FIELDS)}")
+        if k == "emails" and v:
+            valid_e, invalid_e = parse_email_tokens(v, allow_domains=False)
+            if invalid_e:
+                sys.exit(f"Invalid email address(es): {', '.join(invalid_e)}")
+            v = join_list(valid_e)
         if k == "status":
             st_c, st_ok = normalize_status(v)
             if not st_ok:
@@ -451,9 +605,9 @@ def cmd_update(a):
         else:
             pairs_local = pairs
         r.update(pairs_local)
-        if r.get("status") == "unsubscribed" or r.get("reply_intent") == "unsubscribe":
-            if r.get("emails"):
-                c.add_suppression(r["emails"])
+        if "status" in pairs and "notes" not in pairs:
+            clear_contact_hold(r)
+        apply_manual_restriction(c, r)
         r["updated_at"] = now()
         print(f"updated: {r['id']}")
     c.save(rows)
@@ -550,18 +704,18 @@ def cmd_delete(a):
 def cmd_suppress(a):
     c = Campaign(a.campaign)
     c.ensure()
-    existing = c.suppressed()
+    detail = c.add_suppression_detailed(*a.items)
+    if detail["invalid"] or not detail["valid"]:
+        bad = ", ".join(detail["invalid"]) if detail["invalid"] else "(empty)"
+        sys.exit(f"Invalid email or domain for suppression: {bad}")
+    for item in detail["added"]:
+        print(f"suppressed: {item}")
+    for item in detail["already_present"]:
+        print(f"already suppressed: {item}")
     rows = c.load()
-    with open(c.suppression, "a", encoding="utf-8") as f:
-        for item in a.items:
-            item = item.strip().lower()
-            if item and item not in existing:
-                f.write(item + "\n")
-                existing.add(item)
-                print(f"suppressed: {item}")
     supp = c.suppressed()
     for r in rows:
-        addrs = split_list(r.get("emails", ""))
+        addrs = parse_email_tokens(r.get("emails", ""), allow_domains=False)[0]
         if not addrs:
             continue
         blocked = [e for e in addrs if is_suppressed(e, supp)]
@@ -582,7 +736,10 @@ def cmd_suppress(a):
 
 def cmd_sync_suppression(a):
     c = Campaign(a.campaign)
-    res = backfill_suppression(c)
+    if getattr(a, "repair_file", False):
+        res = audit_suppression_file(c, apply=not getattr(a, "preview_only", False))
+    else:
+        res = backfill_suppression(c)
     print(json.dumps(res, ensure_ascii=False))
 
 
@@ -629,6 +786,8 @@ def main():
     s.set_defaults(fn=cmd_suppress)
 
     s = sub.add_parser("sync-suppression"); s.add_argument("campaign")
+    s.add_argument("--repair-file", action="store_true", help="preview or repair abnormal entries in suppression.txt")
+    s.add_argument("--preview-only", action="store_true", help="preview abnormal suppression.txt entries without modifying")
     s.set_defaults(fn=cmd_sync_suppression)
 
     a = p.parse_args()

@@ -29,8 +29,9 @@ from email.utils import formataddr, formatdate, make_msgid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import (DEMO_MARKER, Campaign, int_range, is_suppressed,  # noqa: E402
-                     normalize_status, now, split_list, today)
+from _common import (DEMO_MARKER, Campaign, has_contact_hold, int_range,  # noqa: E402
+                     is_suppressed, normalize_status, now, parse_email_tokens,
+                     split_list, today)
 from verify_emails import check_syntax_and_policy  # noqa: E402
 
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,24}$")
@@ -199,10 +200,13 @@ def validate(
     lead_st_known = True
     if lead and lead.get("status"):
         lead_st, lead_st_known = normalize_status(lead["status"])
+    hold_reason = has_contact_hold(lead) if lead else ""
 
-    # Never allow cold outreach, follow-up, OR manual reply to bypass unsubscribed / bounced / skip / unknown status
+    # Never allow cold outreach, follow-up, OR manual reply to bypass unsubscribed / bounced / skip / unknown / hold
     if lead and not lead_st_known:
         errors.append(f"lead has unrecognized status '{lead['status']}' (paused until reviewed)")
+    elif lead and hold_reason:
+        errors.append(f"lead is paused pending review ({hold_reason})")
     elif lead and lead_st in ("unsubscribed", "bounced", "skip"):
         errors.append(f"lead status is '{lead_st}'")
     elif is_reply:
@@ -218,7 +222,7 @@ def validate(
             if orig.get("lead_id") and meta.get("lead_id") and orig["lead_id"] != meta["lead_id"]:
                 errors.append(f"reply_to_id '{rid}' belongs to '{orig['lead_id']}', not '{meta['lead_id']}'")
             orig_sender = (orig.get("from_email") or "").strip().lower()
-            referred = [e.lower() for e in split_list(orig.get("extracted_contacts", ""))]
+            referred = parse_email_tokens(orig.get("extracted_contacts", ""), allow_domains=False)[0]
             to_low = to.lower()
             if to_low:
                 if to_low == orig_sender:

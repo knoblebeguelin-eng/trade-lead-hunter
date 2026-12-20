@@ -33,8 +33,9 @@ from email.utils import getaddresses, parsedate_to_datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import (DEMO_MARKER, Campaign, REPLY_INTENTS, STATUSES, domain_of,  # noqa: E402
-                     int_range, now, split_list)
+from _common import (DEMO_MARKER, Campaign, REPLY_INTENTS, STATUSES,  # noqa: E402
+                     add_contact_hold, domain_of, int_range, is_suppressed,
+                     join_list, now, parse_email_tokens, split_list)
 from verify_emails import FREE_MAIL_DOMAINS  # noqa: E402
 
 REPLY_FIELDS = [
@@ -329,14 +330,44 @@ def save_replies(c: Campaign, rows: list[dict]) -> None:
         w.writerows(rows)
 
 
+COMPANY_UNSUB_RE = re.compile(
+    r"\b(our company|our team|our organization|our organisation|our firm|our domain|entire company|"
+    r"anyone at|stop emailing us|unsubscribe us|remove us)\b|我们公司|整家公司|不要再发给我们",
+    re.I,
+)
+PERSONAL_UNSUB_RE = re.compile(
+    r"\b(unsubscribe me|remove me|remove my email|remove my address|my email address|my e-mail|"
+    r"take me off|delete my email)\b|移除我的邮箱|删除我的邮箱|把我的邮箱|我个人",
+    re.I,
+)
+
+
+def detect_unsubscribe_scope(text: str) -> str:
+    """Distinguish explicit single-address opt-out ('personal') vs 'company' vs 'ambiguous'."""
+    t = (text or "").strip()
+    if COMPANY_UNSUB_RE.search(t):
+        return "company"
+    if PERSONAL_UNSUB_RE.search(t):
+        return "personal"
+    return "ambiguous"
+
+
 def _add_suppression(c: Campaign, addr: str) -> None:
     c.add_suppression(addr)
 
 
 def _recompute_lead_from_replies(
     lead: dict, all_replies: list[dict], forced_status: str | None = None,
+    suppressed: set[str] | None = None,
 ) -> None:
-    """Update lead summary/intent/status chronologically; unsubscribe is sticky and always wins."""
+    """Update lead summary/intent/status chronologically; respect personal vs company opt-out on multi-contact leads."""
+    supp = suppressed or set()
+    all_emails = parse_email_tokens(lead.get("emails", ""), allow_domains=False)[0]
+    blocked_emails = [e for e in all_emails if is_suppressed(e, supp)]
+    active_emails = [e for e in all_emails if not is_suppressed(e, supp)]
+    if blocked_emails and active_emails:
+        lead["emails"] = join_list(active_emails + blocked_emails)
+
     lead_replies = sorted(
         (r for r in all_replies if r.get("lead_id") == lead["id"]),
         key=lambda r: (r.get("received_at", ""), r.get("reply_id", "")),
@@ -349,11 +380,52 @@ def _recompute_lead_from_replies(
         or forced_status == "unsubscribed"
     )
     if is_unsub:
-        lead["status"] = "unsubscribed"
-        lead["reply_intent"] = "unsubscribe"
         src = unsub_replies[-1] if unsub_replies else (lead_replies[-1] if lead_replies else None)
+        if not active_emails or forced_status == "unsubscribed":
+            lead["status"] = "unsubscribed"
+            lead["reply_intent"] = "unsubscribe"
+            if src:
+                lead["reply_summary"] = f"[{src['received_at'][:10]}] {src['summary']}"
+            lead["updated_at"] = now()
+            return
+
+        # Multi-contact company still has non-suppressed active colleague(s): distinguish personal vs company scope!
+        tag = f"受退订限制邮箱: {', '.join(blocked_emails)}"
+        if tag not in (lead.get("notes") or ""):
+            lead["notes"] = (lead["notes"] + " | " + tag) if lead.get("notes") else tag
+        scopes = [detect_unsubscribe_scope(r.get("snippet", "")) for r in unsub_replies] if unsub_replies else ["ambiguous"]
+        who_unsub = src["from_email"] if src else ", ".join(blocked_emails)
+        if unsub_replies and all(sc == "personal" for sc in scopes):
+            # Explicit personal email opt-out: keep colleague(s) contactable, do NOT mark whole company unsubscribed!
+            other_replies = [r for r in lead_replies if r.get("intent") != "unsubscribe"]
+            if other_replies:
+                non_ooo = [r for r in other_replies if r.get("intent") != "out_of_office"]
+                chosen = non_ooo[-1] if non_ooo else other_replies[-1]
+                lead["reply_intent"] = chosen["intent"]
+                lead["reply_summary"] = (
+                    f"[{chosen['received_at'][:10]}] {chosen['summary']}（个人邮箱退订已隔离: {who_unsub}）"
+                )
+            else:
+                if lead.get("reply_intent") == "unsubscribe":
+                    lead["reply_intent"] = ""
+                if lead.get("status") == "unsubscribed":
+                    lead["status"] = "new"
+                if src:
+                    lead["reply_summary"] = f"[{src['received_at'][:10]}] [个人邮箱退订: {who_unsub}] {src['summary']}"
+            lead["updated_at"] = now()
+            return
+
+        # Scope is ambiguous or mentions 'us'/'company' while other colleagues exist: pause & ask user to confirm!
+        add_contact_hold(
+            lead,
+            f"联系人 {who_unsub} 要求退订，同公司仍有 {', '.join(active_emails)}，请确认仅限制该邮箱还是整家公司",
+        )
+        if lead.get("reply_intent") == "unsubscribe":
+            lead["reply_intent"] = "needs_review"
+        if lead.get("status") in ("", "new", "enriched", "scored", "drafted", "unsubscribed"):
+            lead["status"] = "skip"
         if src:
-            lead["reply_summary"] = f"[{src['received_at'][:10]}] {src['summary']}"
+            lead["reply_summary"] = f"[{src['received_at'][:10]}] [待确认退订范围: {who_unsub}] {src['summary']}"
         lead["updated_at"] = now()
         return
 
@@ -365,6 +437,21 @@ def _recompute_lead_from_replies(
 
     non_ooo = [r for r in lead_replies if r.get("intent") != "out_of_office"]
     chosen = non_ooo[-1] if non_ooo else lead_replies[-1]
+
+    if chosen["intent"] == "bounce" and active_emails:
+        tag = f"退信失效邮箱: {', '.join(blocked_emails)}"
+        if tag not in (lead.get("notes") or ""):
+            lead["notes"] = (lead["notes"] + " | " + tag) if lead.get("notes") else tag
+        other = [r for r in non_ooo if r.get("intent") != "bounce"]
+        if other:
+            chosen = other[-1]
+        else:
+            lead["reply_summary"] = f"[{chosen['received_at'][:10]}] [单个邮箱退信: {chosen['from_email']}] {chosen['summary']}"
+            if forced_status:
+                lead["status"] = forced_status
+            lead["updated_at"] = now()
+            return
+
     lead["reply_intent"] = chosen["intent"]
     lead["reply_summary"] = f"[{chosen['received_at'][:10]}] {chosen['summary']}"
 
@@ -394,7 +481,7 @@ def process_messages(c: Campaign, raw_messages: list[bytes], self_email: str = "
     self_dom = self_email.split("@")[-1] if "@" in self_email else ""
 
     for r in leads:
-        for e in split_list(r.get("emails", "")):
+        for e in parse_email_tokens(r.get("emails", ""), allow_domains=False)[0]:
             lead_by_email[e.lower()] = r
         dom = (r.get("domain") or domain_of(r.get("website", ""))).lower()
         if dom and dom not in FREE_MAIL_DOMAINS and dom != self_dom:
@@ -548,8 +635,9 @@ def process_messages(c: Campaign, raw_messages: list[bytes], self_email: str = "
         stats["by_intent"][intent] = stats["by_intent"].get(intent, 0) + 1
 
     # Step B: Recompute each touched lead's state chronologically with sticky unsubscribe protection
+    supp_set = c.suppressed()
     for lead in touched_leads.values():
-        _recompute_lead_from_replies(lead, existing_replies)
+        _recompute_lead_from_replies(lead, existing_replies, suppressed=supp_set)
 
     existing_replies.sort(key=lambda r: r.get("received_at", ""), reverse=True)
     save_replies(c, existing_replies)
@@ -684,17 +772,23 @@ def set_reply_intent(
 
     leads = c.load()
     lead = next((l for l in leads if l["id"] == rec["lead_id"]), None)
-    # Write suppression FIRST, regardless of whether `status` was also passed alongside `intent`!
+    # Write suppression FIRST, respecting single-sender vs explicit company-wide status
     if intent == "unsubscribe" or status == "unsubscribed":
         _add_suppression(c, rec["from_email"])
         if lead and lead.get("emails"):
-            c.add_suppression(lead["emails"])
+            lead_addrs = parse_email_tokens(lead["emails"], allow_domains=False)[0]
+            if status == "unsubscribed" or len(lead_addrs) <= 1:
+                c.add_suppression(*lead_addrs)
     elif intent == "bounce" or status == "bounced":
         _add_suppression(c, rec["from_email"])
+        if lead and lead.get("emails"):
+            lead_addrs = parse_email_tokens(lead["emails"], allow_domains=False)[0]
+            if len(lead_addrs) == 1:
+                c.add_suppression(lead_addrs[0])
 
     if lead:
-        forced = "unsubscribed" if (intent == "unsubscribe" or status == "unsubscribed") else status
-        _recompute_lead_from_replies(lead, rows, forced_status=forced)
+        forced = "unsubscribed" if status == "unsubscribed" else status
+        _recompute_lead_from_replies(lead, rows, forced_status=forced, suppressed=c.suppressed())
         c.save(leads)
     return rec
 

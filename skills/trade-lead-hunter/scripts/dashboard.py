@@ -33,11 +33,14 @@ from urllib.parse import parse_qs, quote, urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (DEMO_MARKER, EMAIL_CHECKS, FIELDS, MIGRATED_MARKER,  # noqa: E402
                      REPLY_INTENTS, SKILL_DIR, STATUSES, Campaign,
-                     get_data_root, get_migration_target, int_range,
-                     is_suppressed, load_app_config, normalize_grade,
-                     normalize_score, normalize_status, now, record_migration,
-                     register_recent_root, safe_score_float, set_data_root,
-                     slug, split_list, upsert)
+                     audit_suppression_file, clear_contact_hold,
+                     compare_backup_and_target, get_data_root,
+                     get_migration_target, has_contact_hold, int_range,
+                     is_suppressed, join_list, load_app_config,
+                     merge_backup_to_target, normalize_grade, normalize_score,
+                     normalize_status, now, parse_email_tokens,
+                     record_migration, register_recent_root, safe_score_float,
+                     set_data_root, slug, split_list, upsert)
 import inbox as inbox_mod  # noqa: E402
 import leads as leads_mod  # noqa: E402
 import send as send_mod  # noqa: E402
@@ -93,10 +96,39 @@ def discover_other_roots(active_root: Path) -> list[dict]:
     return out
 
 
-def get_campaign(root: Path, name: str | None) -> Campaign:
+def discover_backups_with_unsynced_edits(active_root: Path) -> list[dict]:
+    """Check known migrated source directories for accidental post-migration edits not yet in active_root."""
+    cfg = load_app_config()
+    migs = cfg.get("migrations") or {}
+    active_res = active_root.resolve()
+    out = []
+    for src_raw, tgt_raw in migs.items():
+        try:
+            src_p = Path(src_raw).resolve()
+            tgt_p = Path(tgt_raw).resolve()
+        except Exception:
+            continue
+        if not (src_p / "leads.csv").exists() or not (tgt_p / "leads.csv").exists():
+            continue
+        if tgt_p.parent != active_res and src_p.parent != active_res:
+            continue
+        diff = compare_backup_and_target(src_p, tgt_p)
+        if diff["has_unsynced_restrictions"] or diff["backup_only_leads"]:
+            out.append(dict(diff, name=tgt_p.name))
+    return out
+
+
+def get_campaign(root: Path, name: str | None, writable: bool = False) -> Campaign:
     if not name or not NAME_RE.match(name) or name in (".", "..") or ".." in name or name not in campaigns(root):
         raise ApiError(404, f"项目不存在: {name}")
-    return Campaign(root / name)
+    c = Campaign(root / name)
+    if writable and c.stale_backup_target:
+        raise ApiError(
+            409,
+            f"项目“{name}”是已迁移的旧备份副本（只读保护），禁止直接修改。"
+            f"请切换至正式项目目录操作：{c.stale_backup_target}",
+        )
+    return c
 
 
 def stats(c: Campaign) -> dict:
@@ -106,11 +138,15 @@ def stats(c: Campaign) -> dict:
     log = send_mod.read_log(c)
     replies = inbox_mod.load_replies(c)
     pos_intents = {"interested", "question", "referral"}
+    mig_target = str(c.stale_backup_target) if c.stale_backup_target else ""
+    b_diff = compare_backup_and_target(c.dir, c.stale_backup_target) if c.stale_backup_target else None
+    abnormal_supp = audit_suppression_file(c, apply=False)["abnormal"]
     return {
         "total": len(rows),
         "with_email": sum(1 for r in rows if r["emails"]),
         "domain_mx_ready": sum(1 for r in rows if r.get("email_check") == "valid"),
         "verified_valid": sum(1 for r in rows if r.get("email_check") == "valid"),
+        "paused_hold": sum(1 for r in rows if has_contact_hold(r)),
         "by_status": count("status"),
         "by_grade": count("grade"),
         "by_country": count("country"),
@@ -122,6 +158,10 @@ def stats(c: Campaign) -> dict:
         "replies_total": len(replies),
         "positive_replies": sum(1 for r in replies if r.get("intent") in pos_intents),
         "is_demo": (c.dir / DEMO_MARKER).exists(),
+        "is_migrated_backup": bool(mig_target),
+        "migrated_target": mig_target,
+        "backup_diff": b_diff,
+        "abnormal_suppression_count": len(abnormal_supp),
         "campaign_dir": str(c.dir),
     }
 
@@ -160,6 +200,11 @@ def _validate_field(k: str, v: str) -> str:
     if k not in EDITABLE:
         raise ApiError(400, f"字段不可编辑: {k}")
     v = str(v).strip()
+    if k == "emails" and v:
+        valid_e, invalid_e = parse_email_tokens(v, allow_domains=False)
+        if invalid_e:
+            raise ApiError(400, f"邮箱格式无效: {', '.join(invalid_e)}")
+        return join_list(valid_e)
     if k == "status":
         st_c, st_ok = normalize_status(v)
         if not st_ok or not st_c:
@@ -394,8 +439,15 @@ class Handler(BaseHTTPRequestHandler):
     def get_api_meta(self, q):
         cs = campaigns(self.root)
         demos = [n for n in cs if (self.root / n / DEMO_MARKER).exists()]
+        backups = {}
+        for n in cs:
+            t = get_migration_target(self.root / n)
+            if t:
+                backups[n] = str(t)
         return {
             "root": str(self.root.resolve()), "campaigns": cs, "demo_campaigns": demos,
+            "migrated_backups": backups,
+            "unsynced_backups": discover_backups_with_unsynced_edits(self.root),
             "other_roots": discover_other_roots(self.root),
             "fields": FIELDS, "editable": EDITABLE, "statuses": STATUSES,
             "email_checks": [x for x in EMAIL_CHECKS if x],
@@ -410,8 +462,9 @@ class Handler(BaseHTTPRequestHandler):
         supp = c.suppressed()
         rows = c.load()
         for r in rows:
-            addrs = split_list(r.get("emails", ""))
+            addrs = parse_email_tokens(r.get("emails", ""), allow_domains=False)[0]
             r["_blocked_emails"] = ";".join(e for e in addrs if is_suppressed(e, supp))
+            r["_contact_hold"] = has_contact_hold(r)
         return rows
 
     def get_api_page(self, q):
@@ -448,6 +501,21 @@ class Handler(BaseHTTPRequestHandler):
     def get_api_suppression(self, q):
         return sorted(get_campaign(self.root, q.get("c")).suppressed())
 
+    def get_api_suppression_repair_preview(self, q):
+        c = get_campaign(self.root, q.get("c"))
+        return audit_suppression_file(c, apply=False)
+
+    def get_api_root_compare_backup(self, q):
+        b_raw = (q.get("backup") or "").strip()
+        b_dir = Path(b_raw).expanduser().resolve() if b_raw else get_campaign(self.root, q.get("c")).dir
+        if not (b_dir / "leads.csv").exists():
+            raise ApiError(404, f"未找到旧备份项目: {b_dir}")
+        t_raw = (q.get("target") or "").strip()
+        t_dir = Path(t_raw).expanduser().resolve() if t_raw else get_migration_target(b_dir)
+        if not t_dir or not (t_dir / "leads.csv").exists():
+            raise ApiError(400, f"该项目未关联已迁移的正式目录: {b_dir}")
+        return compare_backup_and_target(b_dir, t_dir)
+
     def get_api_profile(self, q):
         c = get_campaign(self.root, q.get("c"))
         return {"text": c.profile.read_text(encoding="utf-8") if c.profile.exists() else ""}
@@ -466,19 +534,52 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---------- POST api ----------
     def post_api_root_switch(self, q):
-        raw = str(self.body_json().get("path", "")).strip()
+        body = self.body_json()
+        raw = str(body.get("path", "")).strip()
+        readonly_backup = bool(body.get("readonly_backup", False))
         if not raw:
             raise ApiError(400, "请输入数据目录路径")
         p = Path(raw).expanduser().resolve()
-        # If user selected an individual campaign folder (containing leads.csv), switch to its parent root
         selected_camp = ""
+        redirected_from = ""
+        formal_target = ""
+        # If user selected an individual campaign folder (containing leads.csv):
+        # default to opening the formal migrated project if it was already migrated!
         if (p / "leads.csv").exists():
-            selected_camp = p.name
-            p = p.parent
+            mig = get_migration_target(p)
+            if mig and not readonly_backup:
+                redirected_from = str(p)
+                formal_target = str(mig)
+                selected_camp = mig.name
+                p = mig.parent
+            else:
+                selected_camp = p.name
+                p = p.parent
         p.mkdir(parents=True, exist_ok=True)
         Handler.root = set_data_root(p)
-        return {"ok": True, "root": str(Handler.root), "campaigns": campaigns(Handler.root),
-                "selected": selected_camp}
+        return {
+            "ok": True, "root": str(Handler.root), "campaigns": campaigns(Handler.root),
+            "selected": selected_camp,
+            "redirected_from_backup": redirected_from, "formal_target": formal_target,
+        }
+
+    def post_api_root_merge_backup(self, q):
+        body = self.body_json()
+        b_raw = str(body.get("backup_dir") or "").strip()
+        if not b_raw:
+            raise ApiError(400, "缺少旧备份目录路径")
+        b_dir = Path(b_raw).expanduser().resolve()
+        if not (b_dir / "leads.csv").exists():
+            raise ApiError(404, f"旧备份项目不存在: {b_dir}")
+        t_raw = str(body.get("target_dir") or "").strip()
+        t_dir = Path(t_raw).expanduser().resolve() if t_raw else get_migration_target(b_dir)
+        if not t_dir or not (t_dir / "leads.csv").exists():
+            raise ApiError(400, f"未找到对应的正式项目目录: {b_dir}")
+        return merge_backup_to_target(
+            b_dir, t_dir,
+            sync_suppressions=bool(body.get("sync_suppressions", True)),
+            sync_leads=bool(body.get("sync_leads", False)),
+        )
 
     def post_api_root_import_legacy(self, q):
         src_raw = str(self.body_json().get("source_root", "")).strip()
@@ -528,7 +629,7 @@ class Handler(BaseHTTPRequestHandler):
     def post_api_demo_reset(self, q):
         body = self.body_json()
         name = str(body.get("name") or DEMO_NAME).strip()
-        c = get_campaign(self.root, name)
+        c = get_campaign(self.root, name, writable=True)
         if not (c.dir / DEMO_MARKER).exists():
             raise ApiError(400, "仅允许重置带有示例标记的演示项目")
         counts = {
@@ -543,7 +644,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def post_api_demo_delete(self, q):
         name = str(self.body_json().get("name") or DEMO_NAME).strip()
-        c = get_campaign(self.root, name)
+        c = get_campaign(self.root, name, writable=True)
         if not (c.dir / DEMO_MARKER).exists():
             raise ApiError(400, "仅允许通过此接口清除带有示例标记的演示项目")
         shutil.rmtree(c.dir)
@@ -553,6 +654,9 @@ class Handler(BaseHTTPRequestHandler):
         name = str(self.body_json().get("name", "")).strip()
         if not name or not NAME_RE.match(name) or name in (".", "..") or ".." in name:
             raise ApiError(400, "项目名称无效（请使用中英文、数字、短横线或下划线）")
+        mig = get_migration_target(self.root / name)
+        if mig:
+            raise ApiError(409, f"该目录下存在已迁移备份“{name}”（只读保护），正式项目位于：{mig}")
         c = Campaign(self.root / name)
         c.ensure()
         if not c.profile.exists():
@@ -560,7 +664,7 @@ class Handler(BaseHTTPRequestHandler):
         return {"ok": True, "name": name, "campaigns": campaigns(self.root)}
 
     def post_api_lead(self, q):
-        c = get_campaign(self.root, q.get("c"))
+        c = get_campaign(self.root, q.get("c"), writable=True)
         data = self.body_json()
         lid, changes = data.get("id"), data.get("changes") or {}
         rows = c.load()
@@ -568,19 +672,18 @@ class Handler(BaseHTTPRequestHandler):
         if not row:
             raise ApiError(404, f"客户不存在: {lid}")
         validated = {k: _validate_field(k, v) for k, v in changes.items()}
-        # Write suppression list FIRST when marked unsubscribed
         if validated.get("status") == "unsubscribed" or validated.get("reply_intent") == "unsubscribe":
-            emails_val = validated.get("emails", row.get("emails", ""))
-            if emails_val:
-                c.add_suppression(emails_val)
             validated.setdefault("status", "unsubscribed")
         row.update(validated)
+        if "status" in validated and "notes" not in validated:
+            clear_contact_hold(row)
+        leads_mod.apply_manual_restriction(c, row)
         row["updated_at"] = now()
         c.save(rows)
         return row
 
     def post_api_lead_add(self, q):
-        c = get_campaign(self.root, q.get("c"))
+        c = get_campaign(self.root, q.get("c"), writable=True)
         data = self.body_json()
         rec: dict = {}
         for k, v in data.items():
@@ -616,7 +719,7 @@ class Handler(BaseHTTPRequestHandler):
         }
 
     def post_api_lead_import(self, q):
-        c = get_campaign(self.root, q.get("c"))
+        c = get_campaign(self.root, q.get("c"), writable=True)
         data = self.body_json()
         text = str(data.get("content", ""))
         fmt = str(data.get("format", "auto")).lower()
@@ -649,7 +752,7 @@ class Handler(BaseHTTPRequestHandler):
         return st
 
     def post_api_lead_batch(self, q):
-        c = get_campaign(self.root, q.get("c"))
+        c = get_campaign(self.root, q.get("c"), writable=True)
         data = self.body_json()
         ids = set(data.get("ids") or [])
         action = data.get("action")
@@ -669,11 +772,12 @@ class Handler(BaseHTTPRequestHandler):
             affected = 0
             for r in rows:
                 if r["id"] in ids:
-                    if mark_unsub and r.get("emails"):
-                        c.add_suppression(r["emails"])
                     r.update(changes)
+                    if "status" in changes and "notes" not in changes:
+                        clear_contact_hold(r)
                     if mark_unsub:
                         r["status"] = "unsubscribed"
+                    leads_mod.apply_manual_restriction(c, r)
                     r["updated_at"] = now()
                     affected += 1
             c.save(rows)
@@ -681,7 +785,7 @@ class Handler(BaseHTTPRequestHandler):
         raise ApiError(400, f"未知批量操作: {action}")
 
     def post_api_verify(self, q):
-        c = get_campaign(self.root, q.get("c"))
+        c = get_campaign(self.root, q.get("c"), writable=True)
         data = self.body_json()
         ids = data.get("ids") or None
         prune = bool(data.get("prune_invalid", False))
@@ -693,13 +797,19 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def post_api_draft_create(self, q):
-        c = get_campaign(self.root, q.get("c"))
+        c = get_campaign(self.root, q.get("c"), writable=True)
         data = self.body_json()
         kind = str(data.get("kind") or "cold").strip().lower()
         if kind not in ("cold", "reply"):
             raise ApiError(400, "草稿类型无效（仅支持 cold 或 reply）")
         lead_id = str(data.get("lead_id") or "").strip()
-        to = str(data.get("to") or "").strip()
+        raw_to = str(data.get("to") or "").strip()
+        to = ""
+        if raw_to:
+            valid_to, invalid_to = parse_email_tokens(raw_to, allow_domains=False)
+            if invalid_to or len(valid_to) != 1:
+                raise ApiError(400, f"收件邮箱格式无效（须为单个有效邮箱）：{raw_to}")
+            to = valid_to[0]
         subject = str(data.get("subject") or "").strip()
         body = str(data.get("body") or "").strip()
         followup = int(data.get("followup") or 0)
@@ -709,13 +819,16 @@ class Handler(BaseHTTPRequestHandler):
         rows = c.load()
         lead = next((r for r in rows if r["id"] == lead_id), None) if lead_id else None
         lead_st = normalize_status(lead.get("status", ""))[0] if lead else ""
+        hold = has_contact_hold(lead) if lead else ""
         if lead and lead_st in ("unsubscribed", "bounced"):
             raise ApiError(400, f"该客户状态为“{lead_st}”，受退订/退信保护，不能创建发信草稿")
+        if lead and hold:
+            raise ApiError(400, f"该客户处于暂停联系待核实状态（{hold}），请先在详情中确认状态后再建稿")
         if not to and lead and lead.get("emails"):
-            # Pick first non-suppressed email if multi-contact company
             supp_set = c.suppressed()
-            active = [e for e in split_list(lead["emails"]) if not is_suppressed(e, supp_set)]
-            to = active[0] if active else split_list(lead["emails"])[0]
+            lead_addrs = parse_email_tokens(lead["emails"], allow_domains=False)[0]
+            active = [e for e in lead_addrs if not is_suppressed(e, supp_set)]
+            to = active[0] if active else (lead_addrs[0] if lead_addrs else "")
         if to and send_mod.is_suppressed(to, c.suppressed()):
             raise ApiError(400, f"收件邮箱 {to} 已在退订/黑名单中，不能创建发信草稿")
 
@@ -730,7 +843,7 @@ class Handler(BaseHTTPRequestHandler):
             if orig.get("lead_id") and lead_id and orig["lead_id"] != lead_id:
                 raise ApiError(400, f"原信记录属于客户 {orig['lead_id']}，与 {lead_id} 不一致")
             orig_sender = (orig.get("from_email") or "").strip().lower()
-            referred = [e.lower() for e in split_list(orig.get("extracted_contacts", ""))]
+            referred = parse_email_tokens(orig.get("extracted_contacts", ""), allow_domains=False)[0]
             if not to:
                 to = orig_sender
             if send_mod.is_suppressed(to, c.suppressed()):
@@ -786,7 +899,7 @@ class Handler(BaseHTTPRequestHandler):
         return {"ok": True, "name": base_name, "kind": kind}
 
     def post_api_draft(self, q):
-        c = get_campaign(self.root, q.get("c"))
+        c = get_campaign(self.root, q.get("c"), writable=True)
         data = self.body_json()
         name, content = data.get("name", ""), data.get("content", "")
         if not DRAFT_RE.match(name) or ".." in name or not (c.drafts / name).exists():
@@ -797,7 +910,7 @@ class Handler(BaseHTTPRequestHandler):
         return {"ok": True}
 
     def post_api_draft_delete(self, q):
-        c = get_campaign(self.root, q.get("c"))
+        c = get_campaign(self.root, q.get("c"), writable=True)
         name = self.body_json().get("name", "")
         if not DRAFT_RE.match(name) or ".." in name or not (c.drafts / name).exists():
             raise ApiError(404, "草稿不存在")
@@ -807,13 +920,13 @@ class Handler(BaseHTTPRequestHandler):
         return {"ok": True}
 
     def post_api_profile(self, q):
-        c = get_campaign(self.root, q.get("c"))
+        c = get_campaign(self.root, q.get("c"), writable=True)
         text = str(self.body_json().get("text", ""))
         c.profile.write_text(text.replace("\r\n", "\n"), encoding="utf-8")
         return {"ok": True}
 
     def post_api_inbox_fetch(self, q):
-        c = get_campaign(self.root, q.get("c"))
+        c = get_campaign(self.root, q.get("c"), writable=True)
         if (c.dir / DEMO_MARKER).exists():
             raise ApiError(400, "示例项目仅供本地预览体验，禁止连接真实 IMAP 邮箱")
         data = self.body_json()
@@ -824,7 +937,7 @@ class Handler(BaseHTTPRequestHandler):
         return inbox_mod.process_messages(c, raw, self_email=cfg.get("self_email", ""))
 
     def post_api_inbox_import(self, q):
-        c = get_campaign(self.root, q.get("c"))
+        c = get_campaign(self.root, q.get("c"), writable=True)
         items = self.body_json().get("files") or []
         if not items:
             raise ApiError(400, "未选择 .eml 邮件文件")
@@ -833,7 +946,7 @@ class Handler(BaseHTTPRequestHandler):
         return inbox_mod.process_messages(c, raws, self_email=cfg.get("self_email", ""))
 
     def post_api_reply_intent(self, q):
-        c = get_campaign(self.root, q.get("c"))
+        c = get_campaign(self.root, q.get("c"), writable=True)
         data = self.body_json()
         try:
             rec = inbox_mod.set_reply_intent(
@@ -847,23 +960,53 @@ class Handler(BaseHTTPRequestHandler):
         return rec
 
     def post_api_suppress(self, q):
-        c = get_campaign(self.root, q.get("c"))
-        item = str(self.body_json().get("item", "")).strip().lower()
-        if not re.match(r"^(@?[a-z0-9.\-]+\.[a-z]{2,24}|[^@\s]+@[a-z0-9.\-]+\.[a-z]{2,24})$", item):
-            raise ApiError(400, "请输入邮箱或 @域名")
-        c.add_suppression(item)
+        c = get_campaign(self.root, q.get("c"), writable=True)
+        raw_item = str(self.body_json().get("item", "")).strip()
+        valid, invalid = parse_email_tokens(raw_item, allow_domains=True)
+        if invalid or not valid:
+            bad = ", ".join(invalid) if invalid else "(空输入)"
+            raise ApiError(400, f"无法解析退订邮箱或域名：{bad}（请输入有效邮箱或 @域名，如 buyer@example.de 或 @example.de）")
+        detail = c.add_suppression_detailed(raw_item)
         leads_mod.backfill_suppression(c)
-        return {"ok": True}
+        return {
+            "ok": True,
+            "added": detail["added"],
+            "already_present": detail["already_present"],
+            "normalized": detail["valid"],
+        }
 
     def post_api_suppression_sync(self, q):
-        c = get_campaign(self.root, q.get("c"))
+        c = get_campaign(self.root, q.get("c"), writable=True)
         return leads_mod.backfill_suppression(c)
 
+    def post_api_suppression_repair(self, q):
+        body = self.body_json()
+        apply_flag = bool(body.get("apply", False))
+        c = get_campaign(self.root, q.get("c"), writable=apply_flag)
+        res = audit_suppression_file(c, apply=apply_flag)
+        if apply_flag and res.get("repaired"):
+            leads_mod.backfill_suppression(c)
+        return res
+
     def post_api_unsuppress(self, q):
-        c = get_campaign(self.root, q.get("c"))
-        item = str(self.body_json().get("item", "")).strip().lower()
+        c = get_campaign(self.root, q.get("c"), writable=True)
+        raw_item = str(self.body_json().get("item", "")).strip()
+        valid, _ = parse_email_tokens(raw_item, allow_domains=True)
+        targets = {raw_item.lower()} | set(valid)
+        if raw_item.startswith("@"):
+            targets.add(raw_item[1:].lower())
         lines = c.suppression.read_text(encoding="utf-8").splitlines() if c.suppression.exists() else []
-        c.suppression.write_text("\n".join(l for l in lines if l.strip().lower() != item) + "\n", encoding="utf-8")
+        kept = []
+        for l in lines:
+            s = l.strip()
+            if not s or s.startswith("#"):
+                kept.append(l)
+                continue
+            lv, _ = parse_email_tokens(s, allow_domains=True)
+            if s.lower() in targets or (len(lv) == 1 and lv[0] in targets):
+                continue
+            kept.append(l)
+        c.suppression.write_text("\n".join(kept) + "\n", encoding="utf-8")
         return {"ok": True}
 
 

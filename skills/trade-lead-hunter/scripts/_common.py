@@ -47,6 +47,16 @@ LIST_FIELDS = {"emails", "phones", "whatsapp"}
 MIGRATED_MARKER = ".migrated_to.json"
 DEMO_MARKER = ".demo_campaign"
 
+STRICT_EMAIL_RE = re.compile(
+    r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,24}$"
+)
+STRICT_DOMAIN_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,24}$"
+)
+CONTACT_HOLD_RE = re.compile(r"\[暂停发信待核实:\s*([^\]]+)\]")
+
 STATUS_ALIASES = {
     "新线索": "new", "新建": "new", "待处理": "new", "未联系": "new",
     "已补全": "enriched", "已抓取": "enriched",
@@ -205,7 +215,7 @@ def make_id(row: dict) -> str:
 
 
 def split_list(value: str) -> list[str]:
-    return [v.strip() for v in re.split(r"[;,\n]", value or "") if v.strip()]
+    return [v.strip() for v in re.split(r"[;,\n\r；，、]+", value or "") if v.strip()]
 
 
 def join_list(values) -> str:
@@ -216,6 +226,131 @@ def join_list(values) -> str:
             seen.add(key)
             out.append(v)
     return ";".join(out)
+
+
+def parse_email_tokens(raw: str, allow_domains: bool = False) -> tuple[list[str], list[str]]:
+    """Shared parser for lead email cells and suppression entries.
+
+    Handles ASCII/Chinese separators (; ； , ， 、 | newline), RFC display names (`Alice <a@b.de>`,
+    `"Weber, Klaus" <k@b.de>`), `mailto:`, parenthesized addresses, and (when allow_domains=True)
+    normalizes bare domains (`example.de`) and `@example.de` uniformly to `@example.de`.
+    Returns `(deduped_valid_lowercase, invalid_tokens)`.
+    """
+    if not raw or not str(raw).strip():
+        return [], []
+    trans = str.maketrans({"；": ";", "，": ",", "、": ";", "｜": ";", "＜": "<", "＞": ">", "＠": "@"})
+    s = str(raw).translate(trans)
+
+    chunks: list[str] = []
+    buf: list[str] = []
+    in_quote = False
+    angle_depth = 0
+    for ch in s:
+        if ch == '"':
+            in_quote = not in_quote
+            buf.append(ch)
+        elif not in_quote and ch == "<":
+            angle_depth += 1
+            buf.append(ch)
+        elif not in_quote and ch == ">" and angle_depth > 0:
+            angle_depth -= 1
+            buf.append(ch)
+        elif not in_quote and angle_depth == 0 and ch in ";,\n\r\t|":
+            tok = "".join(buf).strip()
+            if tok:
+                chunks.append(tok)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        chunks.append(tail)
+
+    valid: list[str] = []
+    invalid: list[str] = []
+    seen: set[str] = set()
+
+    def _add_valid(v: str) -> None:
+        vl = v.lower()
+        if vl not in seen:
+            seen.add(vl)
+            valid.append(vl)
+
+    def _clean_mailto(val: str) -> str:
+        v = val.strip()
+        if v.lower().startswith("mailto:"):
+            v = v[7:].split("?", 1)[0].strip()
+        return v
+
+    def _check_atom(tok: str) -> None:
+        t = _clean_mailto(tok).strip().strip("'\"")
+        if not t:
+            return
+        if STRICT_EMAIL_RE.fullmatch(t):
+            _add_valid(t)
+            return
+        if allow_domains:
+            dom = t[1:] if t.startswith("@") else t
+            if "/" not in dom and ":" not in dom and STRICT_DOMAIN_RE.fullmatch(dom):
+                _add_valid("@" + dom)
+                return
+        invalid.append(tok.strip())
+
+    for chunk in chunks:
+        c_clean = _clean_mailto(chunk)
+        m_ang = re.fullmatch(r"[^<>]*<\s*([^<>]+?)\s*>", c_clean)
+        if m_ang:
+            inner = _clean_mailto(m_ang.group(1)).strip()
+            if STRICT_EMAIL_RE.fullmatch(inner):
+                _add_valid(inner)
+            else:
+                invalid.append(chunk)
+            continue
+        m_par = re.fullmatch(r"[^()（）@]+[（(]\s*([^()（）\s]+@[^()（）\s]+)\s*[)）]", c_clean)
+        if m_par:
+            inner = _clean_mailto(m_par.group(1)).strip()
+            if STRICT_EMAIL_RE.fullmatch(inner):
+                _add_valid(inner)
+            else:
+                invalid.append(chunk)
+            continue
+        ws_parts = c_clean.split()
+        if len(ws_parts) > 1 and all(("@" in p or (allow_domains and "." in p)) for p in ws_parts):
+            for p in ws_parts:
+                _check_atom(p)
+        else:
+            _check_atom(chunk)
+
+    return valid, invalid
+
+
+def has_contact_hold(row: dict) -> str:
+    reasons = CONTACT_HOLD_RE.findall(row.get("notes") or "")
+    return "；".join(reasons)
+
+
+def add_contact_hold(row: dict, reason: str) -> bool:
+    clean_reason = (reason or "").replace("]", ")").strip()
+    if not clean_reason:
+        return False
+    tag = f"[暂停发信待核实: {clean_reason}]"
+    cur = row.get("notes") or ""
+    if tag in cur:
+        return False
+    row["notes"] = f"{cur} | {tag}" if cur else tag
+    return True
+
+
+def clear_contact_hold(row: dict) -> bool:
+    cur = row.get("notes") or ""
+    if not CONTACT_HOLD_RE.search(cur):
+        return False
+    parts = [p.strip() for p in cur.split("|")]
+    kept = [p for p in parts if p and not CONTACT_HOLD_RE.fullmatch(p)]
+    cleaned = " | ".join(CONTACT_HOLD_RE.sub("", p).strip() for p in kept)
+    cleaned = re.sub(r"\s*\|\s*\|\s*", " | ", cleaned).strip(" |")
+    row["notes"] = cleaned
+    return True
 
 
 # ---- Unified user configuration & data directory ----
@@ -416,7 +551,10 @@ class Campaign:
 
     def save(self, rows: list[dict]) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
-        extra = sorted({k for r in rows for k in r if k not in FIELDS and k is not None})
+        extra = sorted({
+            k for r in rows for k in r
+            if k not in FIELDS and k is not None and not str(k).startswith("_")
+        })
         fd, tmp = tempfile.mkstemp(dir=self.dir, suffix=".tmp")
         with os.fdopen(fd, "w", newline="", encoding="utf-8-sig") as f:
             w = csv.DictWriter(f, fieldnames=FIELDS + extra, extrasaction="ignore")
@@ -430,52 +568,143 @@ class Campaign:
             return set()
         out = set()
         for line in self.suppression.read_text(encoding="utf-8").splitlines():
-            line = line.strip().lower()
-            if line and not line.startswith("#"):
-                out.add(line)
+            raw = line.strip()
+            if not raw or raw.startswith("#"):
+                continue
+            valid, _ = parse_email_tokens(raw, allow_domains=True)
+            if valid:
+                out.update(valid)
+            else:
+                out.add(raw.lower())
         return out
 
-    def add_suppression(self, *addrs: str) -> list[str]:
-        """Write email(s) or @domain(s) to suppression.txt immediately as an independent block."""
+    def add_suppression_detailed(self, *addrs: str) -> dict:
+        """Parse, validate, normalize (@domain / pure email), and append to suppression.txt."""
         self.ensure()
         existing = self.suppressed()
         added: list[str] = []
-        with open(self.suppression, "a", encoding="utf-8") as f:
-            for raw in addrs:
-                for item in split_list(raw):
-                    clean = item.strip().lower()
-                    if clean and ("@" in clean) and clean not in existing:
+        already: list[str] = []
+        valid_all: list[str] = []
+        invalid_all: list[str] = []
+        for raw in addrs:
+            v_list, inv_list = parse_email_tokens(raw, allow_domains=True)
+            for inv in inv_list:
+                if inv not in invalid_all:
+                    invalid_all.append(inv)
+            for v in v_list:
+                if v not in valid_all:
+                    valid_all.append(v)
+        if valid_all:
+            with open(self.suppression, "a", encoding="utf-8") as f:
+                for clean in valid_all:
+                    if clean not in existing:
                         f.write(clean + "\n")
                         existing.add(clean)
                         added.append(clean)
-        return added
+                    else:
+                        already.append(clean)
+        return {"added": added, "already_present": already, "valid": valid_all, "invalid": invalid_all}
+
+    def add_suppression(self, *addrs: str) -> list[str]:
+        """Write email(s) or @domain(s) to suppression.txt immediately as an independent block."""
+        return self.add_suppression_detailed(*addrs)["added"]
+
+
+def audit_suppression_file(c: Campaign, apply: bool = False) -> dict:
+    """Inspect suppression.txt for malformed/combined/bare-domain entries; optionally repair while archiving originals."""
+    if not c.suppression.exists():
+        return {"abnormal": [], "repaired": False, "added_entries": [], "archived_originals": 0}
+    raw_lines = c.suppression.read_text(encoding="utf-8").splitlines()
+    abnormal: list[dict] = []
+    comments: list[str] = []
+    canonical_entries: list[str] = []
+    seen: set[str] = set()
+
+    def _keep(entry: str) -> None:
+        el = entry.lower()
+        if el not in seen:
+            seen.add(el)
+            canonical_entries.append(el)
+
+    for idx, line in enumerate(raw_lines, start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            comments.append(line)
+            continue
+        valid, invalid = parse_email_tokens(stripped, allow_domains=True)
+        is_canonical = (not invalid and len(valid) == 1 and stripped.lower() == valid[0])
+        if is_canonical:
+            _keep(valid[0])
+        else:
+            abnormal.append({
+                "line": idx,
+                "original": stripped,
+                "proposed": valid,
+                "invalid": invalid,
+            })
+            for v in valid:
+                _keep(v)
+
+    if not apply or not abnormal:
+        return {
+            "abnormal": abnormal,
+            "repaired": False,
+            "total_effective": len(canonical_entries),
+        }
+
+    stamp = today()
+    archive_comments = [
+        f"# [原记录留存 {stamp} 第{item['line']}行] {item['original']}"
+        for item in abnormal
+    ]
+    if not comments:
+        comments = ["# One email or @domain per line. These are never contacted."]
+    new_lines = comments + archive_comments + canonical_entries
+    c.suppression.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    return {
+        "abnormal": abnormal,
+        "repaired": True,
+        "archived_originals": len(archive_comments),
+        "total_effective": len(canonical_entries),
+    }
 
 
 def is_suppressed(email: str, suppressed: set[str]) -> bool:
-    email = email.lower().strip()
-    dom = email.split("@")[-1]
-    return email in suppressed or ("@" + dom) in suppressed or dom in suppressed
+    valid, _ = parse_email_tokens(email, allow_domains=False)
+    addr = valid[0] if valid else email.lower().strip()
+    dom = addr.split("@")[-1]
+    return addr in suppressed or ("@" + dom) in suppressed or dom in suppressed
 
 
 def merge_lead(
     existing: dict, new: dict, overwrite: bool = False, suppressed: set[str] | None = None,
 ) -> bool:
-    """Merge `new` into `existing`. Sticky unsubscribe always wins over ordinary statuses."""
+    """Merge `new` into `existing`. Sticky unsubscribe/bounce & contact holds win over ordinary imports."""
     changed = False
     old_st = existing.get("status", "") or ""
     new_st = (new.get("status") or "").strip()
+    force_pause = (new.get("_force_pause_reason") or "").strip()
     supp = suppressed or set()
-    old_emails = split_list(existing.get("emails", ""))
-    was_email_only_unsub = bool(old_emails) and all(is_suppressed(e, supp) for e in old_emails)
+    old_emails = parse_email_tokens(existing.get("emails", ""), allow_domains=False)[0]
+    was_email_only_restrict = bool(old_emails) and all(is_suppressed(e, supp) for e in old_emails)
 
     for k, v in new.items():
-        if k in ("id", "created_at", "status") or v is None:
+        if k in ("id", "created_at", "status") or str(k).startswith("_") or v is None:
             continue
         v = str(v).strip()
         if not v:
             continue
         old = existing.get(k, "") or ""
-        if k in LIST_FIELDS:
+        if k == "emails":
+            old_e = parse_email_tokens(old, allow_domains=False)[0]
+            new_e = parse_email_tokens(v, allow_domains=False)[0]
+            merged = join_list(old_e + new_e)
+            if merged != old:
+                existing[k] = merged
+                changed = True
+        elif k in LIST_FIELDS:
             merged = join_list(split_list(old) + split_list(v))
             if merged != old:
                 existing[k] = merged
@@ -487,25 +716,36 @@ def merge_lead(
                 existing[k] = v
                 changed = True
 
-    # Status merge with strict unsubscribe priority & multi-contact awareness
-    all_emails = split_list(existing.get("emails", ""))
+    # Status merge with strict unsubscribe/bounce priority, multi-contact awareness & conflict holds
+    all_emails = parse_email_tokens(existing.get("emails", ""), allow_domains=False)[0]
     blocked_emails = [e for e in all_emails if is_suppressed(e, supp)]
     active_emails = [e for e in all_emails if not is_suppressed(e, supp)]
     if blocked_emails and active_emails:
-        # Put active contacts first so multi-contact companies see non-suppressed first
         reordered = join_list(active_emails + blocked_emails)
         if reordered != existing.get("emails", ""):
             existing["emails"] = reordered
             changed = True
 
-    if old_st == "unsubscribed":
-        # Ordinary re-import of the same email or a company-wide unsubscribe NEVER clears unsubscribed.
-        # Only if previous unsubscribe was solely for specific suppressed email(s) and a DIFFERENT
+    if force_pause:
+        if add_contact_hold(existing, force_pause):
+            changed = True
+        if old_st in ("", "new", "enriched", "scored", "drafted"):
+            if old_st != "skip":
+                existing["status"] = "skip"
+                changed = True
+        existing["_merge_status_note"] = (
+            f"未知状态已触发暂停联系保护（当前客户状态为“{existing.get('status') or 'skip'}”，已标记待人工核实）"
+        )
+    elif old_st in ("unsubscribed", "bounced"):
+        # Ordinary re-import of the same restricted email or company-wide restriction NEVER clears restriction.
+        # Only if previous restriction was solely for specific suppressed email(s) and a DIFFERENT
         # non-suppressed colleague email is now added to the same company, keep blocked email tagged
-        # and allow remaining active colleague(s) to stay contactable (order-independent import).
-        if was_email_only_unsub and active_emails and new_st != "unsubscribed":
-            existing["status"] = new_st or "new"
-            tag = f"受退订限制邮箱: {', '.join(blocked_emails)}"
+        # and allow remaining active colleague(s) to stay contactable (100% order-independent import).
+        if was_email_only_restrict and active_emails and new_st not in ("unsubscribed", "bounced"):
+            target_st = new_st or "new"
+            existing["status"] = target_st
+            label = "退信失效邮箱" if old_st == "bounced" else "受退订限制邮箱"
+            tag = f"{label}: {', '.join(blocked_emails)}"
             if tag not in (existing.get("notes") or ""):
                 existing["notes"] = (existing["notes"] + " | " + tag) if existing.get("notes") else tag
             changed = True
@@ -515,7 +755,6 @@ def merge_lead(
                 existing["status"] = "unsubscribed"
                 changed = True
         else:
-            # Multi-contact company: specific unsubscribed email is in suppression.txt, active contacts remain
             tag = f"受退订限制邮箱: {', '.join(blocked_emails)}"
             if tag not in (existing.get("notes") or ""):
                 existing["notes"] = (existing["notes"] + " | " + tag) if existing.get("notes") else tag
@@ -530,6 +769,24 @@ def merge_lead(
             if tag not in (existing.get("notes") or ""):
                 existing["notes"] = (existing["notes"] + " | " + tag) if existing.get("notes") else tag
                 changed = True
+    elif new_st in ("skip", "error", "replied", "meeting", "won", "sent"):
+        if overwrite or old_st in ("", "new"):
+            if old_st != new_st:
+                prev_label = old_st or "new"
+                existing["status"] = new_st
+                if prev_label != new_st and new_st in ("skip", "error", "replied", "meeting", "won"):
+                    existing["_merge_status_note"] = (
+                        f"已有客户原状态为“{prev_label}”，已按导入记录更新为“{new_st}”并暂停批量开发信，请核对"
+                    )
+                changed = True
+        elif old_st != new_st:
+            # Preserve existing follow-up progress (e.g. scored/drafted/sent/meeting), but pause outreach until verified!
+            reason = f"原状态“{old_st}”与导入状态“{new_st}”不一致"
+            if add_contact_hold(existing, reason):
+                changed = True
+            existing["_merge_status_note"] = (
+                f"已有客户原状态为“{old_st}”，导入状态为“{new_st}”：已保留原跟进资料并暂停开发信，请核对确认"
+            )
     elif new_st:
         if overwrite or not old_st:
             if old_st != new_st:
@@ -545,7 +802,15 @@ def upsert(
     rows: list[dict], new: dict, overwrite: bool = False, campaign: Campaign | None = None,
 ) -> tuple[str, str]:
     """Insert or merge a lead. Writes suppression FIRST if the incoming record is unsubscribed/bounced."""
-    new = {k: ("" if v is None else str(v).strip()) for k, v in new.items()}
+    force_pause = str(new.get("_force_pause_reason") or "").strip()
+    new = {k: ("" if v is None else str(v).strip()) for k, v in new.items() if not str(k).startswith("_")}
+    if force_pause:
+        new["_force_pause_reason"] = force_pause
+
+    if new.get("emails"):
+        valid_e, _ = parse_email_tokens(new["emails"], allow_domains=False)
+        new["emails"] = join_list(valid_e)
+
     if new.get("status"):
         st_canon, st_ok = normalize_status(new["status"])
         if st_ok:
@@ -576,22 +841,127 @@ def upsert(
     lid = new.get("id") or make_id(new)
     for r in rows:
         if r["id"] == lid or (new.get("domain") and r.get("domain") == new["domain"]):
-            # If the incoming unsubscribed row had no email column, suppress existing lead's emails
+            # If the incoming unsubscribed row had no email column, suppress existing lead's single email
             if campaign is not None and (incoming_unsub or incoming_bounce) and not new.get("emails") and r.get("emails"):
-                campaign.add_suppression(r["emails"])
-                supp = campaign.suppressed()
+                r_addrs = parse_email_tokens(r["emails"], allow_domains=False)[0]
+                if len(r_addrs) == 1:
+                    campaign.add_suppression(r_addrs[0])
+                    supp = campaign.suppressed()
+                elif len(r_addrs) > 1:
+                    add_contact_hold(r, "导入无邮箱列的退订/退信记录，但该客户含多个联系人，请确认限制范围")
             return r["id"], ("merged" if merge_lead(r, new, overwrite, suppressed=supp) else "unchanged")
 
     row = {k: "" for k in FIELDS}
-    row.update(new)
+    row.update({k: v for k, v in new.items() if not str(k).startswith("_")})
     row["id"] = lid
     row["status"] = row.get("status") or "new"
-    # If all emails on a brand-new row are already in suppression.txt, enforce unsubscribed status
-    row_emails = split_list(row.get("emails", ""))
+    if force_pause:
+        row["status"] = "skip"
+        add_contact_hold(row, force_pause)
+    row_emails = parse_email_tokens(row.get("emails", ""), allow_domains=False)[0]
     if row_emails and supp and all(is_suppressed(e, supp) for e in row_emails):
         if row["status"] in ("new", "enriched", "scored", "drafted"):
-            row["status"] = "unsubscribed"
+            row["status"] = "unsubscribed" if not incoming_bounce else "bounced"
     row["verified"] = row.get("verified") or "no"
     row["created_at"] = row["updated_at"] = now()
     rows.append(row)
     return lid, "added"
+
+
+def compare_backup_and_target(backup_dir: Path, target_dir: Path) -> dict:
+    """Compare suppression lists and restricted leads between a migrated backup and its formal target."""
+    b_camp = Campaign(backup_dir.resolve())
+    t_camp = Campaign(target_dir.resolve())
+    b_supp = b_camp.suppressed()
+    t_supp = t_camp.suppressed()
+    b_rows = {r["id"]: r for r in b_camp.load()}
+    t_rows = {r["id"]: r for r in t_camp.load()}
+
+    backup_only_restricted = []
+    for lid, br in b_rows.items():
+        b_st = normalize_status(br.get("status", ""))[0]
+        if b_st in ("unsubscribed", "bounced"):
+            tr = t_rows.get(lid)
+            t_st = normalize_status(tr.get("status", ""))[0] if tr else ""
+            if t_st != b_st:
+                backup_only_restricted.append({
+                    "id": lid,
+                    "company": br.get("company", ""),
+                    "emails": br.get("emails", ""),
+                    "backup_status": b_st,
+                    "target_status": t_st or "(不存在)",
+                })
+
+    backup_only_leads = [
+        {"id": lid, "company": br.get("company", ""), "emails": br.get("emails", ""), "status": br.get("status", "")}
+        for lid, br in b_rows.items() if lid not in t_rows
+    ]
+    return {
+        "backup_dir": str(b_camp.dir),
+        "target_dir": str(t_camp.dir),
+        "backup_only_suppressions": sorted(b_supp - t_supp),
+        "target_only_suppressions": sorted(t_supp - b_supp),
+        "backup_only_restricted_leads": backup_only_restricted,
+        "backup_only_leads": backup_only_leads,
+        "has_unsynced_restrictions": bool((b_supp - t_supp) or backup_only_restricted),
+    }
+
+
+def merge_backup_to_target(
+    backup_dir: Path, target_dir: Path, sync_suppressions: bool = True, sync_leads: bool = False,
+) -> dict:
+    """Safely merge unsynced unsubscribes/restrictions (and optional new leads) from backup to formal target, preserving backup."""
+    diff = compare_backup_and_target(backup_dir, target_dir)
+    b_camp = Campaign(backup_dir.resolve())
+    t_camp = Campaign(target_dir.resolve())
+    t_camp.ensure()
+    added_supp: list[str] = []
+    updated_leads = 0
+    added_leads = 0
+
+    t_rows = t_camp.load()
+    b_rows = {r["id"]: r for r in b_camp.load()}
+
+    if sync_suppressions:
+        if diff["backup_only_suppressions"]:
+            added_supp.extend(t_camp.add_suppression(*diff["backup_only_suppressions"]))
+        supp_now = t_camp.suppressed()
+        for item in diff["backup_only_restricted_leads"]:
+            br = b_rows.get(item["id"])
+            if not br:
+                continue
+            b_st = normalize_status(br.get("status", ""))[0]
+            b_addrs = parse_email_tokens(br.get("emails", ""), allow_domains=False)[0]
+            if len(b_addrs) == 1:
+                added_supp.extend(t_camp.add_suppression(b_addrs[0]))
+                supp_now = t_camp.suppressed()
+            tr = next((r for r in t_rows if r["id"] == item["id"]), None)
+            if tr:
+                t_addrs = parse_email_tokens(tr.get("emails", ""), allow_domains=False)[0]
+                active = [e for e in t_addrs if not is_suppressed(e, supp_now)]
+                if not active:
+                    tr["status"] = b_st
+                    tr["updated_at"] = now()
+                    updated_leads += 1
+                else:
+                    add_contact_hold(tr, f"从旧备份同步到“{b_st}”记录，但同公司存在其他邮箱，请核对限制范围")
+                    tr["updated_at"] = now()
+                    updated_leads += 1
+
+    if sync_leads:
+        for item in diff["backup_only_leads"]:
+            br = b_rows.get(item["id"])
+            if br:
+                _, res = upsert(t_rows, br, overwrite=False, campaign=t_camp)
+                if res == "added":
+                    added_leads += 1
+
+    t_camp.save(t_rows)
+    return {
+        "ok": True,
+        "added_suppressions": sorted(set(added_supp)),
+        "updated_leads": updated_leads,
+        "added_leads": added_leads,
+        "backup_preserved": str(b_camp.dir),
+        "target_dir": str(t_camp.dir),
+    }
