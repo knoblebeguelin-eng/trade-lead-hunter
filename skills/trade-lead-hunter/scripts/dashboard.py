@@ -41,6 +41,7 @@ from _common import (DEMO_MARKER, EMAIL_CHECKS, FIELDS, MIGRATED_MARKER,  # noqa
                      normalize_status, now, parse_email_tokens,
                      record_migration, register_recent_root, safe_score_float,
                      set_data_root, slug, split_list, upsert)
+import ai_workbench as wb_mod  # noqa: E402
 import inbox as inbox_mod  # noqa: E402
 import leads as leads_mod  # noqa: E402
 import send as send_mod  # noqa: E402
@@ -53,6 +54,7 @@ REPLY_ID_RE = re.compile(r"^[\w\-.@]{1,140}$", re.UNICODE)
 EDITABLE = [f for f in FIELDS if f not in ("id", "domain", "created_at", "updated_at")]
 DEMO_NAME = "示例项目-虚构海外买家（可一键清除）"
 LOCK = threading.Lock()
+TASK_MGR = wb_mod.WorkbenchTaskManager(write_lock=LOCK)
 
 
 class ApiError(Exception):
@@ -141,12 +143,45 @@ def stats(c: Campaign) -> dict:
     mig_target = str(c.stale_backup_target) if c.stale_backup_target else ""
     b_diff = compare_backup_and_target(c.dir, c.stale_backup_target) if c.stale_backup_target else None
     abnormal_supp = audit_suppression_file(c, apply=False)["abnormal"]
+    supp = c.suppressed()
+    unscored = sum(
+        1 for r in rows
+        if not (r.get("grade") or "").strip()
+        and r.get("status") not in ("unsubscribed", "bounced")
+        and not has_contact_hold(r)
+    )
+    drafted_lids = set()
+    if c.drafts.exists():
+        for p in c.drafts.glob("*.md"):
+            m, _ = send_mod.parse_draft(p)
+            if not send_mod.is_reply_draft(m) and m.get("lead_id"):
+                drafted_lids.add(m["lead_id"])
+    ab_undrafted = sum(
+        1 for r in rows
+        if (r.get("grade") or "").upper() in ("A", "B")
+        and r["id"] not in drafted_lids
+        and r.get("status") not in ("unsubscribed", "bounced", "skip", "replied", "meeting", "won", "sent")
+        and not has_contact_hold(r)
+        and any(not is_suppressed(e, supp) for e in parse_email_tokens(r.get("emails", ""), allow_domains=False)[0])
+    )
+    pending_replies = sum(
+        1 for r in replies
+        if r.get("intent") not in ("bounce", "unsubscribe") and r.get("ai_reviewed") != "yes"
+    )
+    prof_defaults = wb_mod.parse_profile_defaults(
+        c.profile.read_text(encoding="utf-8") if c.profile.exists() else ""
+    )
     return {
         "total": len(rows),
         "with_email": sum(1 for r in rows if r["emails"]),
         "domain_mx_ready": sum(1 for r in rows if r.get("email_check") == "valid"),
         "verified_valid": sum(1 for r in rows if r.get("email_check") == "valid"),
         "paused_hold": sum(1 for r in rows if has_contact_hold(r)),
+        "unscored_count": unscored,
+        "ab_undrafted_count": ab_undrafted,
+        "pending_replies_count": pending_replies,
+        "profile_defaults": prof_defaults,
+        "daily_plan": wb_mod.load_saved_daily_plan(c),
         "by_status": count("status"),
         "by_grade": count("grade"),
         "by_country": count("country"),
@@ -424,8 +459,11 @@ class Handler(BaseHTTPRequestHandler):
             route = getattr(self, f"{method.lower()}_{url.path.strip('/').replace('/', '_')}", None)
             if not route or not url.path.startswith("/api/"):
                 raise ApiError(404, "not found")
-            with LOCK:
+            if url.path == "/api/ai/test":
                 result = route(q)
+            else:
+                with LOCK:
+                    result = route(q)
             if result is not None:
                 self.send_json(result)
         except ApiError as e:
@@ -449,10 +487,33 @@ class Handler(BaseHTTPRequestHandler):
             "migrated_backups": backups,
             "unsynced_backups": discover_backups_with_unsynced_edits(self.root),
             "other_roots": discover_other_roots(self.root),
+            "ai_engine": wb_mod.get_engine_status(),
             "fields": FIELDS, "editable": EDITABLE, "statuses": STATUSES,
             "email_checks": [x for x in EMAIL_CHECKS if x],
             "reply_intents": [x for x in REPLY_INTENTS if x],
         }
+
+    def get_api_ai_settings(self, q):
+        return wb_mod.get_engine_status()
+
+    def get_api_workbench_tasks(self, q):
+        camp_name = (q.get("c") or "").strip()
+        c = get_campaign(self.root, camp_name) if (camp_name and camp_name in campaigns(self.root)) else None
+        return {
+            "tasks": TASK_MGR.list_tasks(c),
+            "daily_plan": wb_mod.load_saved_daily_plan(c) if c else None,
+        }
+
+    def get_api_workbench_task(self, q):
+        tid = (q.get("id") or "").strip()
+        try:
+            return TASK_MGR.get_task(tid)
+        except KeyError as e:
+            raise ApiError(404, str(e))
+
+    def get_api_workbench_daily_plan(self, q):
+        c = get_campaign(self.root, q.get("c"))
+        return {"plan": wb_mod.load_saved_daily_plan(c) or wb_mod.build_daily_plan_data(c)}
 
     def get_api_stats(self, q):
         return stats(get_campaign(self.root, q.get("c")))
@@ -1008,6 +1069,59 @@ class Handler(BaseHTTPRequestHandler):
             kept.append(l)
         c.suppression.write_text("\n".join(kept) + "\n", encoding="utf-8")
         return {"ok": True}
+
+    def post_api_ai_settings(self, q):
+        wb_mod.save_ai_settings(self.body_json())
+        return wb_mod.get_engine_status()
+
+    def post_api_ai_test(self, q):
+        try:
+            return wb_mod.test_ai_engine()
+        except Exception as e:
+            raise ApiError(400, str(e))
+
+    def post_api_workbench_start(self, q):
+        c = get_campaign(self.root, q.get("c"), writable=True)
+        body = self.body_json()
+        action = str(body.get("action") or "").strip()
+        params = body.get("params") if isinstance(body.get("params"), dict) else body
+        try:
+            task = TASK_MGR.start_task(c, action, params)
+        except (ValueError, RuntimeError) as e:
+            raise ApiError(400, str(e))
+        return {"ok": True, "task": task}
+
+    def post_api_workbench_quick_start(self, q):
+        """One-click onboarding: create project from Product + Country and immediately launch find_leads."""
+        body = self.body_json()
+        product = str(body.get("product") or "").strip()
+        country = str(body.get("country") or "").strip()
+        if not product or not country:
+            raise ApiError(400, "请填写“产品名称”和“目标国家”")
+        clean_prod = re.sub(r"[^\w\-]+", "", product[:18], flags=re.UNICODE) or "外贸获客"
+        clean_ctry = re.sub(r"[^\w\-]+", "", country[:16], flags=re.UNICODE) or "海外"
+        base_name = f"{clean_prod}-{clean_ctry}"
+        name = base_name
+        idx = 2
+        self.root.mkdir(parents=True, exist_ok=True)
+        while (self.root / name).exists():
+            name = f"{base_name}-{idx}"
+            idx += 1
+        c = Campaign(self.root / name)
+        c.ensure()
+        wb_mod.sync_profile_from_inputs(c, body)
+        try:
+            task = TASK_MGR.start_task(c, "find_leads", body)
+        except (ValueError, RuntimeError) as e:
+            raise ApiError(400, str(e))
+        return {"ok": True, "campaign": name, "campaigns": campaigns(self.root), "task": task}
+
+    def post_api_workbench_cancel(self, q):
+        tid = str(self.body_json().get("task_id") or "").strip()
+        try:
+            return {"ok": True, "task": TASK_MGR.cancel_task(tid)}
+        except KeyError as e:
+            raise ApiError(404, str(e))
 
 
 def main():

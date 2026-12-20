@@ -181,6 +181,7 @@ opt-out footer, and logs to `sent_log.csv` while updating lead status to `sent`.
 | `maps_scraper.py` | Google Maps search → business listings (optional, Playwright) |
 | `send.py` | Validate drafts, dry run, rate-limited SMTP sending |
 | `inbox.py fetch/import-eml/list/show/set-intent` | IMAP reply & bounce sync + buyer intent recognition |
-| `dashboard.py` | Local Chinese visual CRM, Kanban board, email verifier & inbox UI |
+| `ai_workbench.py status/test/daily-plan` | Dual-mode AI engine (CLI + API Key) & background workbench tasks |
+| `dashboard.py` | Local Chinese visual AI workbench, CRM, Kanban board, email verifier & inbox UI |
 
 Run any script with `-h` for all options.

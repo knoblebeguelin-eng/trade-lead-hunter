@@ -34,7 +34,7 @@ class InstallerAndPolishTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, f"bat failed:\n{r.stdout}\n{r.stderr}")
             installed = Path(tmp) / ".agents" / "skills" / "trade-lead-hunter" / "scripts"
             for expected in ("leads.py", "enrich.py", "verify_emails.py", "maps_scraper.py",
-                             "send.py", "inbox.py", "dashboard.py", "dashboard.html"):
+                             "send.py", "inbox.py", "ai_workbench.py", "dashboard.py", "dashboard.html"):
                 self.assertTrue((installed / expected).exists(), f"missing {expected}")
 
 

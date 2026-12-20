@@ -98,21 +98,42 @@
   .empty{padding:36px 20px;text-align:center;color:var(--muted)}
   .note{background:#fffaeb;border:1px solid #fedf89;border-radius:8px;padding:10px 14px;margin-bottom:14px;color:#93370d}
   .errbox{background:var(--err-bg);border:1px solid #fecdca;border-radius:8px;padding:10px 14px;margin:10px 0;color:#b42318}
+  /* AI Workbench */
+  .wb-hero{background:linear-gradient(135deg,#fff 0%,#f0f7ff 100%);border:1px solid #b2ddff;border-radius:12px;padding:16px 18px;margin-bottom:16px}
+  .wb-form{display:grid;grid-template-columns:2fr 1.2fr 1.2fr auto auto;gap:10px;align-items:end}
+  @media(max-width:1100px){.wb-form{grid-template-columns:1fr 1fr}}
+  @media(max-width:640px){.wb-form{grid-template-columns:1fr}}
+  .wb-field label{display:block;font-size:12px;font-weight:600;color:#344054;margin-bottom:4px}
+  .wb-field input,.wb-field select{width:100%}
+  .wb-actions{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:16px}
+  @media(max-width:1024px){.wb-actions{grid-template-columns:repeat(2,1fr)}}
+  @media(max-width:560px){.wb-actions{grid-template-columns:1fr}}
+  .wb-act{background:#fff;border:1px solid var(--line);border-radius:10px;padding:14px 15px;display:flex;flex-direction:column;justify-content:space-between;gap:10px}
+  .wb-act h4{margin:0 0 4px;font-size:14.5px;display:flex;align-items:center;justify-content:space-between}
+  .wb-act p{margin:0;font-size:12.5px;color:var(--muted)}
+  .taskbox{background:#101828;color:#f2f4f7;border-radius:10px;padding:13px 16px;margin-bottom:16px}
+  .pbar{height:8px;background:#344054;border-radius:6px;overflow:hidden;margin:8px 0}
+  .pbar > div{height:100%;background:#2e90fa;transition:width .35s}
+  .tasklogs{max-height:150px;overflow:auto;font:12px/1.55 Consolas,"Microsoft YaHei",monospace;color:#d0d5dd;background:#1d2939;padding:8px 10px;border-radius:6px;margin-top:8px}
+  .plan-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:14px}
+  @media(max-width:900px){.plan-grid{grid-template-columns:1fr}}
+  .plan-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid var(--line)}
+  .plan-item:last-child{border-bottom:0}
   a{color:var(--pri)}
 </style>
 </head>
 <body>
 <header>
-  <h1>🎯 外贸猎客 · 客户管理面板</h1>
+  <h1>🎯 外贸猎客 · AI 获客工作台</h1>
   <select id="camp"></select>
   <button class="hbtn" id="newcamp">+ 新建项目</button>
-  <button class="hbtn" id="copyai">📋 复制给 AI 的路径与指令</button>
+  <button class="hbtn" id="aibtn">🤖 AI 引擎</button>
   <button class="hbtn" id="dirbtn">📁 数据目录</button>
-  <button class="hbtn" id="helpbtn">🎓 新手引导</button>
+  <button class="hbtn" id="copyai">📋 命令行/外部AI指令</button>
   <span class="root" id="root" title="点击管理统一数据目录"></span>
 </header>
 <nav id="tabs">
-  <button data-t="overview" class="on">概览</button>
+  <button data-t="overview" class="on">🚀 AI 工作台</button>
   <button data-t="leads">客户管理</button>
   <button data-t="drafts">开发信与回复草稿</button>
   <button data-t="inbox">收件箱与意向</button>
@@ -122,6 +143,7 @@
 </nav>
 <main>
   <div id="banners"></div>
+  <div id="task_area"></div>
   <div id="view"></div>
 </main>
 <aside class="drawer" id="drawer"><div class="hd"><h2 id="dtitle"></h2><div id="dacts" style="display:flex;gap:6px"></div><button class="btn" id="dclose">关闭</button></div><div class="bd" id="dbody"></div></aside>
@@ -172,7 +194,7 @@ const MSG_CN = [
 ];
 const cn = msg => { for(const [re,rep] of MSG_CN){ if(re.test(msg)) return msg.replace(re, rep) } return msg };
 
-let META=null, CAMP="", LEADS=[], TAB="overview", LEAD_MODE="table", SORT={k:"score",d:-1}, SELECTED=new Set();
+let META=null, CAMP="", LEADS=[], TAB="overview", LEAD_MODE="table", SORT={k:"score",d:-1}, SELECTED=new Set(), TASK_TIMER=null, LAST_RUNNING_TID="";
 const $ = s => document.querySelector(s);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const safeUrl = u => /^https?:\/\//i.test(u||"") ? esc(u) : "";
@@ -202,14 +224,23 @@ async function api(path, body){
 const q = p => `${p}${p.includes("?")?"&":"?"}c=${encodeURIComponent(CAMP)}`;
 const campPath = () => META ? (META.root.replace(/[\\/]+$/,"") + (META.root.includes("\\")?"\\":"/") + (CAMP||"<项目名>")) : "";
 
+function updateAiHeaderBadge(){
+  const btn = $("#aibtn");
+  if(!btn || !META || !META.ai_engine) return;
+  const act = META.ai_engine.active || {};
+  btn.textContent = act.ready ? `🟢 AI 引擎：${act.label}` : "🟡 配置 AI 引擎";
+  btn.title = act.label || "点击配置后台 AI 助手或 API Key";
+}
+
 async function init(selectCamp){
   META = await api("/api/meta");
+  updateAiHeaderBadge();
   $("#root").textContent = "统一数据目录：" + META.root;
   $("#root").onclick = openDataDirDrawer;
   $("#dirbtn").onclick = openDataDirDrawer;
   $("#newcamp").onclick = openNewCampaignModal;
+  $("#aibtn").onclick = openAiSettingsDrawer;
   $("#copyai").onclick = openAiPromptDrawer;
-  $("#helpbtn").onclick = openAiPromptDrawer;
 
   const sel = $("#camp");
   document.querySelectorAll("#tabs button").forEach(b=>b.onclick=()=>{TAB=b.dataset.t;document.querySelectorAll("#tabs button").forEach(x=>x.classList.toggle("on",x===b));render()});
@@ -218,6 +249,7 @@ async function init(selectCamp){
     CAMP = "";
     sel.innerHTML = "<option>（暂无项目）</option>";
     renderBanners();
+    $("#task_area").innerHTML = "";
     renderEmptyWelcome();
     return;
   }
@@ -225,7 +257,8 @@ async function init(selectCamp){
   const saved = selectCamp || localStorage.getItem("tlh_camp");
   CAMP = META.campaigns.includes(saved) ? saved : META.campaigns[0];
   sel.value = CAMP;
-  sel.onchange = () => {CAMP = sel.value; SELECTED.clear(); localStorage.setItem("tlh_camp", CAMP); render()};
+  sel.onchange = () => {CAMP = sel.value; SELECTED.clear(); localStorage.setItem("tlh_camp", CAMP); pollTasks(true); render()};
+  pollTasks(true);
   render();
 }
 
@@ -300,20 +333,39 @@ async function handleLegacyImport(sourcePath){
 }
 
 function renderEmptyWelcome(){
-  const sampleCmd = `请使用 trade-lead-hunter 技能，在项目目录 "${META.root}${META.root.includes("\\")?"\\":"/"}LED灯具-德国" 创建获客项目：我们出口商用 LED 面板灯（CE/RoHS，起订量300片），请帮我搜索 20 家德国灯具批发商和进口商，提取官网联系方式、检测域名收信配置并按匹配度打分。`;
+  const eng = (META && META.ai_engine && META.ai_engine.active) || {};
   $("#view").innerHTML = `
-    <div class="panel" style="max-width:880px;margin:16px auto;padding:24px">
-      <h2 style="margin-top:0">👋 欢迎使用外贸猎客（Trade Lead Hunter）</h2>
-      <p class="muted"><b>分工说明</b>：本中文面板可<b>独立管理客户、从 Excel 导入名单、推进销售看板和审阅草稿</b>；联网多语种搜客、官网背调打分与撰写开发信需配合支持技能的 AI 助手（Claude Code / Codex / Antigravity）；收发邮件需另配企业邮箱。</p>
-      <div class="toolbar" style="margin:18px 0">
-        <button class="btn pri" id="w_new">+ 新建真实获客项目</button>
-        <button class="btn" id="w_demo">✨ 加载虚构示例项目（快速体验，可一键清除）</button>
-        <button class="btn" id="w_dir">📁 选择已有项目目录</button>
+    <div class="panel" style="max-width:960px;margin:14px auto;padding:24px">
+      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+        <h2 style="margin:0">👋 欢迎使用外贸猎客 · 一站式 AI 外贸获客工作台</h2>
+        <span class="badge ${eng.ready?'b-ok':'b-warn'}" style="cursor:pointer" id="w_aibadge">${eng.ready?('🟢 后台 AI 已就绪：'+esc(eng.label)):'🟡 点击配置 AI 引擎（支持本机 CLI 或 API Key）'}</span>
       </div>
-      <h3>📋 复制中文搜客指令给 AI 助手（自动同步到本面板）</h3>
-      <pre id="w_cmd">${esc(sampleCmd)}</pre>
-      <button class="btn" id="w_copy">📋 一键复制上述中文指令</button>
+      <p class="muted" style="margin:8px 0 16px">无需敲命令行！在下方输入<b>您的出口产品</b>和<b>目标国家</b>，点击<b>「开始寻找客户」</b>即可自动建立项目、多语种联网搜寻海外批发商/进口商、提取官网邮箱并检测域名收信配置。</p>
+      <div class="wb-hero" style="margin-bottom:18px">
+        <div class="wb-form">
+          <div class="wb-field"><label>📦 产品名称与规格卖点</label><input id="w_prod" placeholder="例如：商用 UGR<19 防眩光 LED 面板灯，CE/ENEC 认证"></div>
+          <div class="wb-field"><label>🌍 目标国家 / 市场</label><input id="w_country" list="country_presets" placeholder="例如：德国 / Germany / 波兰 / 阿联酋"></div>
+          <div class="wb-field"><label>🏢 目标买家类型</label><input id="w_btype" value="进口商、批发商、区域分销商"></div>
+          <div class="wb-field"><label>数量</label><select id="w_max"><option value="10">10 家</option><option value="15" selected>15 家</option><option value="25">25 家</option><option value="40">40 家</option></select></div>
+          <div><button class="btn pri" id="w_go" style="padding:8px 18px;font-weight:600">🔍 开始寻找客户</button></div>
+        </div>
+      </div>
+      <datalist id="country_presets">
+        <option value="德国 Germany"><option value="美国 United States"><option value="英国 United Kingdom">
+        <option value="波兰 Poland"><option value="阿联酋 UAE"><option value="法国 France">
+        <option value="西班牙 Spain"><option value="意大利 Italy"><option value="荷兰 Netherlands">
+        <option value="澳大利亚 Australia"><option value="沙特阿拉伯 Saudi Arabia"><option value="墨西哥 Mexico">
+        <option value="巴西 Brazil"><option value="日本 Japan">
+      </datalist>
+      <div class="toolbar" style="margin-bottom:0">
+        <button class="btn" id="w_new">+ 手动新建空项目（导入已有 Excel 名单）</button>
+        <button class="btn" id="w_demo">✨ 加载虚构示例项目（快速体验功能）</button>
+        <button class="btn" id="w_dir">📁 选择已有项目目录</button>
+        <button class="btn" id="w_aisett">⚙️ 配置后台 AI 引擎</button>
+      </div>
     </div>`;
+  $("#w_aibadge").onclick = openAiSettingsDrawer;
+  $("#w_aisett").onclick = openAiSettingsDrawer;
   $("#w_new").onclick = openNewCampaignModal;
   $("#w_demo").onclick = async()=>{
     const r = await api("/api/demo/create", {});
@@ -321,7 +373,172 @@ function renderEmptyWelcome(){
     await init(r.name);
   };
   $("#w_dir").onclick = openDataDirDrawer;
-  $("#w_copy").onclick = ()=>copyText(sampleCmd, "AI 搜客指令已复制，可直接粘贴到 Claude Code / Codex / Antigravity");
+  $("#w_go").onclick = async()=>{
+    const product = $("#w_prod").value.trim(), country = $("#w_country").value.trim();
+    if(!product || !country) return toast("请填写“产品名称”和“目标国家”");
+    const b = $("#w_go"); b.disabled = true; b.textContent = "正在创建项目并启动搜客…";
+    try{
+      const r = await api("/api/workbench/quick_start", {
+        product, country, buyer_types:$("#w_btype").value.trim(), max_leads:parseInt($("#w_max").value,10)||15,
+      });
+      localStorage.setItem("tlh_camp", r.campaign);
+      toast(`已创建项目“${r.campaign}”，后台正在寻找客户…`);
+      await init(r.campaign);
+    }catch(e){ toast(e.message); b.disabled = false; b.textContent = "🔍 开始寻找客户" }
+  };
+}
+
+// ---------- AI 引擎配置抽屉（本机 CLI + API Key 双模式） ----------
+async function openAiSettingsDrawer(){
+  const info = await api("/api/ai/settings");
+  META.ai_engine = info;
+  updateAiHeaderBadge();
+  const s = info.settings || {};
+  const act = info.active || {};
+  const clis = info.cli_agents || [];
+  const presets = info.provider_presets || {};
+  openDrawer("⚙️ 后台 AI 引擎设置（本机 AI 助手 + API Key 双模式）", `
+    <div class="${act.ready?'legacybar':'note'}" style="margin-bottom:14px">
+      <span>当前生效引擎：<b>${esc(act.label)}</b></span>
+      <button class="btn pri" id="ai_ping">🔌 测试 AI 连接</button>
+    </div>
+    <div id="ai_ping_res"></div>
+    <h3>1. 选择调用模式</h3>
+    <div class="edit">
+      <b>运行模式</b>
+      <select id="ai_mode">
+        <option value="auto" ${s.mode==="auto"?"selected":""}>自动选择（优先用本机已登录 AI 助手免额外费用，否则用下方 API Key）</option>
+        <option value="cli" ${s.mode==="cli"?"selected":""}>仅调用本机已登录的 AI 助手 CLI（Claude Code / Codex / Gemini）</option>
+        <option value="api" ${s.mode==="api"?"selected":""}>仅使用下方配置的大模型 API Key（无需安装任何编程 CLI 工具）</option>
+      </select>
+      <b>本机 AI 助手</b>
+      <select id="ai_cli">
+        <option value="auto" ${s.cli_agent==="auto"?"selected":""}>自动选择已安装的 CLI 助手</option>
+        ${clis.map(c=>`<option value="${esc(c.id)}" ${s.cli_agent===c.id?"selected":""}>${esc(c.label)} — ${c.available?"✓ 已检测到 ("+esc(c.path)+")":"未安装"}</option>`).join("")}
+      </select>
+    </div>
+    <h3>2. 大模型 API Key 配置 <span class="muted small" style="font-weight:400">（适合未安装编程工具的普通外贸电脑）</span></h3>
+    <div class="edit">
+      <b>服务商预设</b>
+      <select id="ai_prov">
+        ${Object.entries(presets).map(([k,v])=>`<option value="${esc(k)}" ${s.api_provider===k?"selected":""}>${esc(v.label)}</option>`).join("")}
+      </select>
+      <b>接口地址</b>
+      <input id="ai_base" value="${esc(s.api_base_url||"")}" placeholder="例如 https://api.deepseek.com/v1">
+      <b>模型名称</b>
+      <input id="ai_model" value="${esc(s.api_model||"")}" placeholder="例如 deepseek-chat / gpt-4o-mini / gemini-2.5-flash">
+      <b>API Key</b>
+      <input id="ai_key" type="password" value="${esc(s.api_key_masked||"")}" placeholder="粘贴您的 API Key（仅保存在本机 ~/.trade-lead-hunter/config.json）">
+      <span></span>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn pri" id="ai_save">💾 保存 AI 引擎设置</button>
+        ${s.has_api_key?`<button class="btn danger" id="ai_clr">清除已保存的 API Key</button>`:""}
+      </div>
+    </div>
+    <p class="muted small">安全说明：本机 CLI 调用仅以纯文本与网页搜索只读模式运行，不开启文件越权写入；所有入库、退订黑名单校验与草稿生成均由本面板安全管控，面板绝不自动群发邮件。</p>`);
+
+  $("#ai_prov").onchange = ()=>{
+    const p = presets[$("#ai_prov").value];
+    if(p){ $("#ai_base").value = p.base_url; $("#ai_model").value = p.default_model; }
+  };
+  const saveNow = async(clearKey=false)=>{
+    const body = {
+      mode: $("#ai_mode").value,
+      cli_agent: $("#ai_cli").value,
+      api_provider: $("#ai_prov").value,
+      api_base_url: $("#ai_base").value.trim(),
+      api_model: $("#ai_model").value.trim(),
+      api_key: clearKey ? "" : $("#ai_key").value.trim(),
+    };
+    const updated = await api("/api/ai/settings", body);
+    META.ai_engine = updated;
+    updateAiHeaderBadge();
+    return updated;
+  };
+  $("#ai_save").onclick = async()=>{
+    try{ await saveNow(false); toast("AI 引擎设置已保存"); openAiSettingsDrawer(); if(!CAMP) renderEmptyWelcome(); }
+    catch(e){ toast(e.message) }
+  };
+  if($("#ai_clr")) $("#ai_clr").onclick = async()=>{
+    await saveNow(true); toast("已清除保存的 API Key"); openAiSettingsDrawer();
+  };
+  $("#ai_ping").onclick = async()=>{
+    const b = $("#ai_ping"); b.disabled = true; b.textContent = "正在测试连接…";
+    $("#ai_ping_res").innerHTML = "";
+    try{
+      await saveNow(false);
+      const r = await api("/api/ai/test", {});
+      $("#ai_ping_res").innerHTML = `<div class="legacybar" style="background:var(--ok-bg);border-color:#a6f4c5;color:#027a48">✓ 连接成功！引擎：<b>${esc(r.engine)}</b>（响应耗时 ${r.elapsed_sec}s）— ${esc(r.reply)}</div>`;
+    }catch(e){
+      $("#ai_ping_res").innerHTML = `<div class="errbox">✗ 连接测试未通过：${esc(e.message)}</div>`;
+    }finally{
+      b.disabled = false; b.textContent = "🔌 测试 AI 连接";
+    }
+  };
+}
+
+// ---------- 后台任务进度轮询与实时控制台 ----------
+async function startWorkbenchTask(action, params={}){
+  if(!CAMP) return toast("请先创建或选择一个获客项目");
+  try{
+    const r = await api(q("/api/workbench/start"), {action, params});
+    LAST_RUNNING_TID = r.task.task_id;
+    toast(`已启动：${r.task.title}`);
+    await pollTasks(true);
+  }catch(e){ toast(e.message, 3800) }
+}
+
+async function pollTasks(forceRender=false){
+  clearTimeout(TASK_TIMER);
+  if(!CAMP){ $("#task_area").innerHTML = ""; return; }
+  try{
+    const res = await api(q("/api/workbench/tasks"));
+    const tasks = res.tasks || [];
+    const running = tasks.find(t=>t.status==="running");
+    const latest = running || tasks[0];
+    if(!latest || (latest.status!=="running" && latest.dismissed)){
+      $("#task_area").innerHTML = "";
+      return;
+    }
+    if(running){
+      LAST_RUNNING_TID = running.task_id;
+      drawTaskBox(running, true);
+      TASK_TIMER = setTimeout(()=>pollTasks(false), 1200);
+    } else {
+      const justFinished = (LAST_RUNNING_TID && latest.task_id === LAST_RUNNING_TID);
+      if(justFinished){
+        LAST_RUNNING_TID = "";
+        drawTaskBox(latest, false);
+        if(latest.status === "done") toast(`✅ ${latest.title} 已完成！`);
+        else if(latest.status === "error") toast(`⚠️ ${latest.title} 中断：${latest.error}`, 4000);
+        await render(true);
+      } else if(forceRender && latest.status === "error"){
+        drawTaskBox(latest, false);
+      }
+    }
+  }catch(_){}
+}
+
+function drawTaskBox(t, isRunning){
+  const statusBadge = t.status==="running" ? '<span class="badge b-info">⏳ 后台执行中</span>'
+    : (t.status==="done" ? '<span class="badge b-ok">✓ 已完成</span>'
+    : (t.status==="cancelled" ? '<span class="badge b-warn">⏹️ 已停止</span>' : '<span class="badge b-err">✗ 执行中断</span>'));
+  $("#task_area").innerHTML = `
+    <div class="taskbox">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+        <div>${statusBadge} <b style="margin-left:6px">${esc(t.title)}</b> — <span style="color:#d0d5dd">${esc(t.step||"")}</span></div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <span class="small" style="color:#98a2b3">${t.progress||0}%</span>
+          ${isRunning?`<button class="btn danger" id="tk_stop" style="padding:3px 10px;font-size:12px">⏹️ 停止任务</button>`
+                     :`<button class="btn" id="tk_hide" style="padding:3px 10px;font-size:12px">收起日志</button>`}
+        </div>
+      </div>
+      <div class="pbar"><div style="width:${t.progress||0}%"></div></div>
+      <div class="tasklogs" id="tk_logs">${(t.logs||[]).slice(-25).map(l=>`<div>${esc(l)}</div>`).join("")}</div>
+    </div>`;
+  const lg = $("#tk_logs"); if(lg) lg.scrollTop = lg.scrollHeight;
+  if($("#tk_stop")) $("#tk_stop").onclick = async()=>{ try{ await api("/api/workbench/cancel", {task_id:t.task_id}); toast("正在停止任务…") }catch(e){ toast(e.message) } };
+  if($("#tk_hide")) $("#tk_hide").onclick = ()=>{ $("#task_area").innerHTML = ""; };
 }
 
 function openDataDirDrawer(){
@@ -450,23 +667,142 @@ function openNewCampaignModal(){
   };
 }
 
-async function render(){
-  closeDrawer();
+async function render(keepDrawer=false){
+  if(!keepDrawer) closeDrawer();
   renderBanners();
   if(!CAMP) return renderEmptyWelcome();
   try{ await ({overview,leads:leadsView,drafts:draftsView,inbox:inboxView,log:logView,supp:suppView,profile:profileView})[TAB]() }
   catch(e){ $("#view").innerHTML = `<div class="empty err">加载失败：${esc(e.message)}</div>` }
 }
 
-// ---------- 概览 ----------
+// ---------- AI 工作台与概览 ----------
 function bars(obj, labeler){
   const entries = Object.entries(obj).sort((a,b)=>b[1]-a[1]); const max = Math.max(1,...entries.map(e=>e[1]));
   return `<div class="bars">${entries.map(([k,v])=>`<div><span class="k" title="${esc(k)}">${labeler?labeler(k):esc(k)}</span><span class="b" style="width:${Math.round(v/max*230)}px"></span><span>${v}</span></div>`).join("")||'<span class="muted">暂无</span>'}</div>`;
 }
+
+function renderDailyPlanHtml(plan){
+  if(!plan) return `<div class="panel">
+    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+      <h3 style="margin:0">📅 今日外贸跟进计划</h3>
+      <button class="btn pri" id="dp_gen_inline">📅 生成今日跟进计划</button>
+    </div>
+    <p class="muted small" style="margin:8px 0 0">点击“生成今日跟进计划”，系统将自动盘点高意向必回询盘、发出满 3–7 天待二次跟进客户、今日安全发信配额与待核实项。</p>
+  </div>`;
+
+  const urg = plan.urgent_replies || [];
+  const due = plan.due_followups || [];
+  const batch = plan.recommended_today_batch || [];
+  const rev = plan.needs_review || [];
+  return `<div class="panel" style="border-color:#b2ddff">
+    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+      <div>
+        <h3 style="margin:0">📅 今日外贸跟进计划（${esc(plan.date||"")}）</h3>
+        <div class="small muted">生成于 ${esc(plan.generated_at||"")} ｜ 今日安全发信配额：已发 <b>${plan.sent_today||0}</b> / 上限 <b>${plan.daily_cap||30}</b>（剩余可发 <b>${plan.quota_remaining||0}</b> 封）</div>
+      </div>
+      <button class="btn" id="dp_refresh">🔄 刷新今日计划</button>
+    </div>
+    ${plan.ai_advice?`<div class="legacybar" style="display:block;white-space:pre-line;margin-bottom:14px"><b>🎯 今日行动重点：</b>\n${esc(plan.ai_advice)}</div>`:""}
+    <div class="plan-grid">
+      <div class="card">
+        <h4 style="margin:0 0 8px">🔥 今日必回客户询盘（${urg.length}）</h4>
+        ${urg.slice(0,6).map(u=>`<div class="plan-item">
+          <div class="small"><b>${esc(u.company||u.lead_id)}</b> <span class="muted">(${esc(u.from_email)})</span><div class="muted">${esc(u.summary)}</div></div>
+          ${u.draft_name?`<button class="btn pri small" data-odraft="${esc(u.draft_name)}">审阅回复稿</button>`
+                        :`<button class="btn small" data-oreply="${esc(u.reply_id)}">查看并回复</button>`}
+        </div>`).join("") || '<div class="small muted">暂无待回高意向询盘</div>'}
+      </div>
+      <div class="card">
+        <h4 style="margin:0 0 8px">🔄 满 3–7 天到期跟进客户（${due.length}）</h4>
+        ${due.slice(0,6).map(d=>`<div class="plan-item">
+          <div class="small"><b>${esc(d.company||d.id)}</b> <span class="muted">(${esc(d.to)})</span><div class="muted">距上次发信 ${d.days_since_last} 天 · 建议第 ${d.next_followup} 次跟进</div></div>
+          ${d.draft_name?`<button class="btn small" data-odraft="${esc(d.draft_name)}">审阅跟进稿</button>`
+                        :`<button class="btn pri small" data-genfu="${esc(d.id)}" data-fustep="${d.next_followup}">✍️ 生成跟进信</button>`}
+        </div>`).join("") || '<div class="small muted">今日暂无到期需二次跟进的客户</div>'}
+      </div>
+      <div class="card">
+        <h4 style="margin:0 0 8px">✉️ 今日推荐首封开发批次（${batch.length}）</h4>
+        ${batch.slice(0,6).map(b=>`<div class="plan-item">
+          <div class="small">${grade(b.grade)} <b>${esc(b.company||b.id)}</b> <span class="muted">${esc(b.country)}</span><div class="muted">${esc(b.to)}</div></div>
+          ${b.draft_name?`<button class="btn small" data-odraft="${esc(b.draft_name)}">审阅草稿</button>`
+                        :`<button class="btn pri small" data-gencold="${esc(b.id)}">生成开发信</button>`}
+        </div>`).join("") || '<div class="small muted">暂无待发 A/B 级客户（可先寻找客户或运行 AI 分析打分）</div>'}
+      </div>
+      <div class="card">
+        <h4 style="margin:0 0 8px">⏸️ 待人工核实与补全项（${rev.length}）</h4>
+        ${rev.slice(0,6).map(x=>`<div class="plan-item">
+          <div class="small"><b>${esc(x.company||x.id)}</b><div class="muted">${esc(x.detail)}</div></div>
+          <button class="btn small" data-olead="${esc(x.id)}">打开核实</button>
+        </div>`).join("") || '<div class="small muted">无状态冲突或待核实异常项</div>'}
+      </div>
+    </div>
+  </div>`;
+}
+
 async function overview(){
   const s = await api(q("/api/stats"));
   const A = s.by_grade.A||0, B = s.by_grade.B||0;
+  const pd = s.profile_defaults || {};
+  const mapsOk = META && META.ai_engine && META.ai_engine.maps_available;
   $("#view").innerHTML = `
+    <div class="wb-hero">
+      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+        <div>
+          <b style="font-size:15.5px">🚀 第一步：输入产品与目标国家，后台自动搜客 + 爬官网提邮箱 + 域名收信检测</b>
+          <span class="muted small" style="margin-left:8px">（无需离开本界面，全程可视化执行）</span>
+        </div>
+        ${mapsOk?`<label class="small"><input type="checkbox" id="wb_maps"> 同时启用 Google 地图商家采集</label>`:""}
+      </div>
+      <div class="wb-form">
+        <div class="wb-field"><label>📦 产品名称与核心规格</label><input id="wb_prod" value="${esc(pd.product||"")}" placeholder="例如：商用 UGR<19 LED 面板灯，CE/ENEC，起订量300片"></div>
+        <div class="wb-field"><label>🌍 目标国家 / 市场</label><input id="wb_country" list="wb_countries" value="${esc(pd.country||"")}" placeholder="例如：德国 / Germany / 波兰 / 美国"></div>
+        <div class="wb-field"><label>🏢 目标买家类型</label><input id="wb_btype" value="进口商、批发商、区域分销商"></div>
+        <div class="wb-field"><label>本轮搜寻数量</label><select id="wb_max"><option value="10">10 家</option><option value="15" selected>15 家</option><option value="25">25 家</option><option value="40">40 家</option></select></div>
+        <div><button class="btn pri" id="wb_find" style="padding:7px 16px;font-weight:600">🔍 开始寻找客户</button></div>
+      </div>
+      <datalist id="wb_countries">
+        <option value="德国 Germany"><option value="美国 United States"><option value="英国 United Kingdom">
+        <option value="波兰 Poland"><option value="阿联酋 UAE"><option value="法国 France">
+        <option value="西班牙 Spain"><option value="意大利 Italy"><option value="荷兰 Netherlands">
+        <option value="澳大利亚 Australia"><option value="沙特阿拉伯 Saudi Arabia"><option value="墨西哥 Mexico">
+        <option value="巴西 Brazil"><option value="日本 Japan">
+      </datalist>
+    </div>
+
+    <div class="wb-actions">
+      <div class="wb-act">
+        <div>
+          <h4><span>🧠 AI 分析客户</span><span class="tag">待打分 ${s.unscored_count||0}</span></h4>
+          <p>读取客户官网快照，五维 100 分制证据化打分分级（A/B/C/D），筛除同行工厂并提取开信切入点。</p>
+        </div>
+        <button class="btn pri" id="wb_score">🧠 AI 分析客户</button>
+      </div>
+      <div class="wb-act">
+        <div>
+          <h4><span>✉️ 生成开发信</span><span class="tag">待写 A/B级 ${s.ab_undrafted_count||0}</span></h4>
+          <p>针对高匹配且具备有效邮箱的买家，一对一定制英文开发信草稿并自动执行退订与反垃圾体检。</p>
+        </div>
+        <button class="btn pri" id="wb_draft">✉️ 生成开发信</button>
+      </div>
+      <div class="wb-act">
+        <div>
+          <h4><span>📬 分析客户回复</span><span class="tag">待复核 ${s.pending_replies_count||0}</span></h4>
+          <p>深度提炼买家来信中文采购诉求，并为高意向询盘自动生成独立的人工回复草稿（不混入群发队列）。</p>
+          <label class="small muted" style="display:block;margin-top:5px"><input type="checkbox" id="wb_imap"> 先同步 IMAP 最新收件箱</label>
+        </div>
+        <button class="btn pri" id="wb_reply">📬 分析客户回复</button>
+      </div>
+      <div class="wb-act">
+        <div>
+          <h4><span>📅 今日跟进计划</span><span class="tag">已发 ${s.sent_today}/${s.sent_total}</span></h4>
+          <p>自动梳理今日必回询盘、满 3–7 天待二次跟进客户、今日推荐首封批次及待人工确认冲突项。</p>
+        </div>
+        <button class="btn pri" id="wb_plan">📅 生成今日跟进计划</button>
+      </div>
+    </div>
+
+    <div id="daily_plan_box">${renderDailyPlanHtml(s.daily_plan)}</div>
+
     <div class="cards">
       <div class="card"><div class="n">${s.total}</div><div class="l">客户总数</div></div>
       <div class="card"><div class="n">${s.with_email}</div><div class="l">已获公开邮箱</div><div class="sub" title="按每位客户最佳地址检查域名MX记录，不代表具体邮箱账号必达">域名具备收信配置 ${s.domain_mx_ready||0}</div></div>
@@ -481,6 +817,41 @@ async function overview(){
       <div class="panel"><h3>域名收信配置检测 <span class="muted small" style="font-weight:400">（按客户最佳地址统计）</span></h3>${bars(s.by_email_check||{}, k=>esc(EC_CN[k]||k))}</div>
       <div class="panel"><h3>国家 / 市场分布</h3>${bars(s.by_country, k=>k==="-"?"未知":esc(k))}</div>
     </div>`;
+
+  $("#wb_find").onclick = ()=>{
+    const product = $("#wb_prod").value.trim(), country = $("#wb_country").value.trim();
+    if(!product || !country) return toast("请先输入“产品名称”和“目标国家”");
+    startWorkbenchTask("find_leads", {
+      product, country, buyer_types:$("#wb_btype").value.trim(),
+      max_leads:parseInt($("#wb_max").value,10)||15,
+      use_maps: !!($("#wb_maps") && $("#wb_maps").checked),
+    });
+  };
+  $("#wb_score").onclick = ()=>startWorkbenchTask("score_leads", {});
+  $("#wb_draft").onclick = ()=>startWorkbenchTask("generate_drafts", {});
+  $("#wb_reply").onclick = ()=>startWorkbenchTask("analyze_replies", {sync_imap: !!($("#wb_imap") && $("#wb_imap").checked)});
+  $("#wb_plan").onclick = ()=>startWorkbenchTask("daily_plan", {});
+  if($("#dp_gen_inline")) $("#dp_gen_inline").onclick = ()=>startWorkbenchTask("daily_plan", {});
+  if($("#dp_refresh")) $("#dp_refresh").onclick = ()=>startWorkbenchTask("daily_plan", {});
+
+  document.querySelectorAll("button[data-odraft]").forEach(b=>b.onclick=async()=>{
+    TAB="drafts"; document.querySelectorAll("#tabs button").forEach(x=>x.classList.toggle("on",x.dataset.t==="drafts"));
+    await draftsView(); openDraft(b.dataset.odraft);
+  });
+  document.querySelectorAll("button[data-oreply]").forEach(b=>b.onclick=async()=>{
+    TAB="inbox"; document.querySelectorAll("#tabs button").forEach(x=>x.classList.toggle("on",x.dataset.t==="inbox"));
+    await inboxView(); openReply(b.dataset.oreply);
+  });
+  document.querySelectorAll("button[data-olead]").forEach(b=>b.onclick=async()=>{
+    TAB="leads"; document.querySelectorAll("#tabs button").forEach(x=>x.classList.toggle("on",x.dataset.t==="leads"));
+    await leadsView(); openLead(b.dataset.olead);
+  });
+  document.querySelectorAll("button[data-genfu]").forEach(b=>b.onclick=()=>{
+    startWorkbenchTask("generate_drafts", {lead_ids:[b.dataset.genfu], followup:parseInt(b.dataset.fustep,10)||1});
+  });
+  document.querySelectorAll("button[data-gencold]").forEach(b=>b.onclick=()=>{
+    startWorkbenchTask("generate_drafts", {lead_ids:[b.dataset.gencold], followup:0});
+  });
 }
 
 // ---------- 客户管理 ----------
@@ -495,6 +866,8 @@ async function leadsView(){
       </div>
       <button class="btn pri" id="btn_add">+ 新增客户</button>
       <button class="btn" id="btn_imp">📥 导入 Excel/CSV/JSON</button>
+      <button class="btn" id="btn_aiscore">🧠 AI 分析客户</button>
+      <button class="btn" id="btn_aidraft">✉️ 生成开发信</button>
       <button class="btn" id="btn_ver">🛡️ 检测域名收信配置</button>
       <button class="btn" id="exp_flt">📤 导出筛选结果</button>
       <button class="btn" id="exp_all">导出全部</button>
@@ -516,6 +889,8 @@ async function leadsView(){
   $("#m_kan").onclick = ()=>{LEAD_MODE="kanban";leadsView()};
   $("#btn_add").onclick = openAddLeadDrawer;
   $("#btn_imp").onclick = openImportDrawer;
+  $("#btn_aiscore").onclick = ()=>startWorkbenchTask("score_leads", SELECTED.size ? {lead_ids:[...SELECTED], rescore_all:true} : {});
+  $("#btn_aidraft").onclick = ()=>startWorkbenchTask("generate_drafts", SELECTED.size ? {lead_ids:[...SELECTED]} : {});
   $("#btn_ver").onclick = async()=>{
     const b=$("#btn_ver"); b.disabled=true; b.textContent="正在检测域名 MX…";
     try{
@@ -855,7 +1230,8 @@ async function draftsView(){
   $("#view").innerHTML = `
     <div class="note"><b>队列隔离保护</b>：面板支持新建、修改与复制草稿，不直接群发。<b>批量开发信</b>使用 <code>send.py "${esc(campPath())}"</code> 预演/发送；<b>人工询盘回复</b>（<code>kind: reply</code>）不会混入批量开发信队列，可点开一键复制去外部邮箱发送，或用 <code>send.py "${esc(campPath())}" --replies</code> 单独发送。</div>
     <div class="toolbar">
-      <button class="btn pri" id="new_draft">+ 新建开发信草稿</button>
+      <button class="btn pri" id="ai_gen_drafts">✉️ 生成开发信（AI 批量定制）</button>
+      <button class="btn" id="new_draft">+ 手动新建草稿</button>
       <span>共 ${ds.length} 封：开发信可发 <span class="ok">${coldOk}</span> 封 ｜ 人工询盘回复可发 <span class="ok">${replyOk}</span> 封 ｜ <span class="err">${errCnt} 封需修正</span></span>
     </div>
     <div class="tablewrap"><table><thead><tr><th>草稿文件 / 队列类型</th><th>收件人</th><th>主题</th><th>词数</th><th>合规与退订检查结果</th></tr></thead><tbody>
@@ -865,6 +1241,7 @@ async function draftsView(){
       <td class="small">${d.errors.map(e=>`<div class="err">✗ ${esc(cn(e))}</div>`).join("")}${d.warnings.map(w=>`<div class="warn">! ${esc(cn(w))}</div>`).join("")}${!d.errors.length&&!d.warnings.length?'<span class="ok">✓ 通过</span>':""}</td></tr>`).join("")
       || '<tr><td colspan="5" class="empty">还没有草稿。可在“客户管理”或“收件箱与意向”点开记录生成，或让 AI 批量撰写。</td></tr>'}
     </tbody></table></div>`;
+  $("#ai_gen_drafts").onclick = ()=>startWorkbenchTask("generate_drafts", {});
   $("#new_draft").onclick = async()=>{
     const res = await api(q("/api/draft/create"), {kind:"cold", to:"", subject:"", body:"Hi team,\n\n\n\nBest regards,\n"});
     await draftsView(); openDraft(res.name);
@@ -910,7 +1287,8 @@ async function inboxView(){
   const counts = {}; list.forEach(r=>{counts[r.intent]=(counts[r.intent]||0)+1});
   $("#view").innerHTML = `
     <div class="toolbar">
-      <button class="btn pri" id="imap_sync">🔄 从邮箱同步回信 (IMAP)</button>
+      <button class="btn pri" id="ai_anl_rep">📬 分析客户回复（AI 提炼与起草回复）</button>
+      <button class="btn" id="imap_sync">🔄 从邮箱同步回信 (IMAP)</button>
       <label class="btn" style="margin:0">📥 导入 .eml 邮件<input type="file" id="eml_in" accept=".eml" multiple style="display:none"></label>
       <select id="f_rep_int"><option value="">全部意向（${list.length}）</option>${Object.entries(INTENT_CN).map(([k,v])=>`<option value="${k}">${esc(v)}（${counts[k]||0}）</option>`).join("")}</select>
       <span class="muted small">退订状态始终优先且自动写入黑名单；已回复客户会自动暂停批量开发信，可单独人工回复。</span>
@@ -929,6 +1307,7 @@ async function inboxView(){
     document.querySelectorAll("tr[data-rid]").forEach(tr=>tr.onclick=()=>openReply(tr.dataset.rid));
   };
   $("#f_rep_int").onchange = draw;
+  $("#ai_anl_rep").onclick = ()=>startWorkbenchTask("analyze_replies", {});
   $("#imap_sync").onclick = async()=>{
     const b=$("#imap_sync"); b.disabled=true; b.textContent="正在连接 IMAP 同步…";
     try{
