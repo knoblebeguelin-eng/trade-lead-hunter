@@ -13,6 +13,7 @@ Commands:
   export   <campaign> --out file.csv [--grade A,B] [--status ..]
   delete   <campaign> <id> [<id>...]
   suppress <campaign> <email-or-@domain> [...]
+  sync-suppression <campaign>                 audit & backfill unsubscribes/statuses in legacy data
 """
 from __future__ import annotations
 
@@ -27,8 +28,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (EMAIL_CHECKS, FIELDS, REPLY_INTENTS, SKILL_DIR, STATUSES,  # noqa: E402
-                     Campaign, get_data_root, int_range, load_app_config, now,
-                     set_data_root, upsert)
+                     Campaign, get_data_root, int_range, is_suppressed, join_list,
+                     load_app_config, normalize_grade, normalize_score,
+                     normalize_status, now, safe_score_float, set_data_root,
+                     split_list, upsert)
 
 LEAD_ARGS = [f for f in FIELDS if f not in ("id", "domain", "created_at", "updated_at")]
 
@@ -64,7 +67,12 @@ def cmd_add(a):
     data = {k: getattr(a, k) for k in LEAD_ARGS if getattr(a, k, None)}
     if not data.get("company") and not data.get("website"):
         sys.exit("Need at least --company or --website")
-    lid, result = upsert(rows, data, overwrite=a.overwrite)
+    if data.get("status"):
+        st_c, st_ok = normalize_status(data["status"])
+        if not st_ok:
+            sys.exit(f"Bad status {data['status']}. Allowed: {', '.join(STATUSES)}")
+        data["status"] = st_c
+    lid, result = upsert(rows, data, overwrite=a.overwrite, campaign=c)
     c.save(rows)
     print(f"{result}: {lid}")
 
@@ -229,27 +237,145 @@ def parse_import_text(
 
 def import_parsed_records(
     rows: list[dict], parsed: dict, default_source: str = "", default_country: str = "",
-    overwrite: bool = False,
+    overwrite: bool = False, campaign: Campaign | None = None,
 ) -> dict:
-    stats: dict = {"added": 0, "merged": 0, "unchanged": 0, "skipped": 0, "failed_rows": []}
+    stats: dict = {
+        "added": 0, "merged": 0, "unchanged": 0, "skipped": 0,
+        "failed_rows": [], "warnings": [], "suppressed_emails": [],
+    }
     for row_num, raw_dict, norm in parsed["records"]:
         rec = dict(norm)
         if default_source and not rec.get("source"):
             rec["source"] = default_source
         if default_country and not rec.get("country"):
             rec["country"] = default_country
+        sample = " | ".join(f"{k}={v}" for k, v in list(raw_dict.items())[:4] if v)[:120]
         if not rec.get("company") and not rec.get("website"):
             stats["skipped"] += 1
-            sample = " | ".join(f"{k}={v}" for k, v in list(raw_dict.items())[:4] if v)
             stats["failed_rows"].append({
                 "row": row_num,
                 "reason": "缺少“公司名称”和“官网网址”",
-                "sample": sample[:120] or "（空行或列名未匹配）",
+                "sample": sample or "（空行或列名未匹配）",
             })
             continue
-        _, res = upsert(rows, rec, overwrite=overwrite)
+
+        # Validate & normalize status (pause row as 'skip' if status is unknown!)
+        if rec.get("status"):
+            raw_st = rec["status"]
+            st_canon, st_ok = normalize_status(raw_st)
+            if st_ok:
+                rec["status"] = st_canon
+            else:
+                rec["status"] = "skip"
+                note = f"原导入状态待核实({raw_st})"
+                rec["notes"] = (rec["notes"] + " | " + note) if rec.get("notes") else note
+                stats["warnings"].append({
+                    "row": row_num,
+                    "reason": f"未知状态“{raw_st}”，已暂设为“不合适(skip)”暂停联系，请人工确认",
+                    "sample": sample,
+                })
+
+        # Validate & normalize score (e.g. "85分" -> "85"; non-numeric -> "" + row warning)
+        if rec.get("score"):
+            raw_sc = rec["score"]
+            sc_canon, sc_ok = normalize_score(raw_sc)
+            if sc_ok:
+                rec["score"] = sc_canon
+            else:
+                rec["score"] = ""
+                note = f"原导入分数无效({raw_sc})"
+                rec["notes"] = (rec["notes"] + " | " + note) if rec.get("notes") else note
+                stats["warnings"].append({
+                    "row": row_num,
+                    "reason": f"分数“{raw_sc}”不是 0-100 的有效数值，已留空",
+                    "sample": sample,
+                })
+
+        # Validate & normalize grade (e.g. "A级" -> "A")
+        if rec.get("grade"):
+            raw_gr = rec["grade"]
+            gr_canon, gr_ok = normalize_grade(raw_gr)
+            if gr_ok:
+                rec["grade"] = gr_canon
+            else:
+                rec["grade"] = ""
+                stats["warnings"].append({
+                    "row": row_num,
+                    "reason": f"分级“{raw_gr}”不是 A/B/C/D，已留空",
+                    "sample": sample,
+                })
+
+        before_supp = set(campaign.suppressed()) if campaign is not None else set()
+        _, res = upsert(rows, rec, overwrite=overwrite, campaign=campaign)
+        if campaign is not None:
+            newly_supp = sorted(campaign.suppressed() - before_supp)
+            for addr in newly_supp:
+                if addr not in stats["suppressed_emails"]:
+                    stats["suppressed_emails"].append(addr)
         stats[res] += 1
     return stats
+
+
+def backfill_suppression(c: Campaign) -> dict:
+    """Audit already-imported legacy leads: normalize Chinese statuses/scores and sync suppression.txt."""
+    c.require()
+    rows = c.load()
+    summary = {"normalized_status": 0, "paused_unknown_status": 0, "normalized_score": 0,
+               "newly_suppressed_emails": [], "leads_marked_unsubscribed": 0}
+    for r in rows:
+        raw_st = (r.get("status") or "").strip()
+        if raw_st:
+            st_c, st_ok = normalize_status(raw_st)
+            if st_ok and st_c != raw_st:
+                r["status"] = st_c
+                r["updated_at"] = now()
+                summary["normalized_status"] += 1
+            elif not st_ok:
+                r["status"] = "skip"
+                note = f"历史未知状态已暂停({raw_st})"
+                r["notes"] = (r["notes"] + " | " + note) if r.get("notes") else note
+                r["updated_at"] = now()
+                summary["paused_unknown_status"] += 1
+
+        raw_sc = (r.get("score") or "").strip()
+        if raw_sc:
+            sc_c, sc_ok = normalize_score(raw_sc)
+            if sc_ok and sc_c != raw_sc:
+                r["score"] = sc_c
+                r["updated_at"] = now()
+                summary["normalized_score"] += 1
+            elif not sc_ok:
+                r["score"] = ""
+                note = f"历史异常分数({raw_sc})"
+                r["notes"] = (r["notes"] + " | " + note) if r.get("notes") else note
+                r["updated_at"] = now()
+
+        if r.get("status") in ("unsubscribed", "bounced") or r.get("reply_intent") in ("unsubscribe", "bounce"):
+            if r.get("emails"):
+                added = c.add_suppression(r["emails"])
+                summary["newly_suppressed_emails"].extend(added)
+
+    supp = c.suppressed()
+    for r in rows:
+        addrs = split_list(r.get("emails", ""))
+        if not addrs:
+            continue
+        blocked = [e for e in addrs if is_suppressed(e, supp)]
+        active = [e for e in addrs if not is_suppressed(e, supp)]
+        if blocked and not active and r.get("status") not in ("unsubscribed", "bounced"):
+            r["status"] = "unsubscribed"
+            r["updated_at"] = now()
+            summary["leads_marked_unsubscribed"] += 1
+        elif blocked and active:
+            reordered = join_list(active + blocked)
+            tag = f"受退订限制邮箱: {', '.join(blocked)}"
+            if reordered != r.get("emails", "") or tag not in (r.get("notes") or ""):
+                r["emails"] = reordered
+                if tag not in (r.get("notes") or ""):
+                    r["notes"] = (r["notes"] + " | " + tag) if r.get("notes") else tag
+                r["updated_at"] = now()
+    c.save(rows)
+    return summary
 
 
 def cmd_import(a):
@@ -265,7 +391,7 @@ def cmd_import(a):
         if not parsed["has_identity_col"] and parsed["headers"]:
             print(f"WARNING ({path.name}): 未识别到公司名称或官网列，当前表头: {parsed['headers']}", file=sys.stderr)
         st = import_parsed_records(rows, parsed, default_source=a.source or "",
-                                   default_country=a.country or "", overwrite=a.overwrite)
+                                   default_country=a.country or "", overwrite=a.overwrite, campaign=c)
         for k in totals:
             totals[k] += st[k]
         all_failures.extend(st["failed_rows"])
@@ -294,14 +420,25 @@ def cmd_update(a):
         k = k.strip()
         if k not in FIELDS or k in ("id", "created_at"):
             sys.exit(f"Unknown/readonly field: {k}. Fields: {', '.join(FIELDS)}")
-        if k == "status" and v not in STATUSES:
-            sys.exit(f"Bad status {v}. Allowed: {', '.join(STATUSES)}")
+        if k == "status":
+            st_c, st_ok = normalize_status(v)
+            if not st_ok:
+                sys.exit(f"Bad status {v}. Allowed: {', '.join(STATUSES)}")
+            v = st_c
+        if k == "score" and v:
+            sc_c, sc_ok = normalize_score(v)
+            if not sc_ok:
+                sys.exit(f"Bad score {v} (must be 0-100).")
+            v = sc_c
         if k == "email_check" and v not in EMAIL_CHECKS:
             sys.exit(f"Bad email_check {v}. Allowed: {', '.join(x for x in EMAIL_CHECKS if x)}")
         if k == "reply_intent" and v not in REPLY_INTENTS:
             sys.exit(f"Bad reply_intent {v}. Allowed: {', '.join(x for x in REPLY_INTENTS if x)}")
-        if k == "grade":
-            v = v.upper()
+        if k == "grade" and v:
+            gr_c, gr_ok = normalize_grade(v)
+            if not gr_ok:
+                sys.exit(f"Bad grade {v} (allowed: A, B, C, D).")
+            v = gr_c
         pairs[k] = v
     missing = []
     for lid in a.ids:
@@ -341,7 +478,7 @@ def cmd_list(a):
     c.require()
     rows = _filter(c.load(), a)
     if a.sort == "score":
-        rows.sort(key=lambda r: float(r["score"] or 0), reverse=True)
+        rows.sort(key=lambda r: safe_score_float(r.get("score", ""), -1.0), reverse=True)
     if a.limit:
         rows = rows[: a.limit]
     fields = a.fields.split(",") if a.fields else ["id", "company", "country", "grade", "score", "status", "emails"]
@@ -420,12 +557,33 @@ def cmd_suppress(a):
             item = item.strip().lower()
             if item and item not in existing:
                 f.write(item + "\n")
+                existing.add(item)
                 print(f"suppressed: {item}")
-            for r in rows:
-                if item in r["emails"].lower() and r["status"] not in ("bounced",):
-                    r["status"] = "unsubscribed" if not a.bounced else "bounced"
-                    r["updated_at"] = now()
+    supp = c.suppressed()
+    for r in rows:
+        addrs = split_list(r.get("emails", ""))
+        if not addrs:
+            continue
+        blocked = [e for e in addrs if is_suppressed(e, supp)]
+        active = [e for e in addrs if not is_suppressed(e, supp)]
+        if blocked and not active and r["status"] not in ("bounced",):
+            r["status"] = "unsubscribed" if not a.bounced else "bounced"
+            r["updated_at"] = now()
+        elif blocked and active:
+            reordered = join_list(active + blocked)
+            label = "退信失效邮箱" if a.bounced else "受退订限制邮箱"
+            tag = f"{label}: {', '.join(blocked)}"
+            r["emails"] = reordered
+            if tag not in (r.get("notes") or ""):
+                r["notes"] = (r["notes"] + " | " + tag) if r.get("notes") else tag
+            r["updated_at"] = now()
     c.save(rows)
+
+
+def cmd_sync_suppression(a):
+    c = Campaign(a.campaign)
+    res = backfill_suppression(c)
+    print(json.dumps(res, ensure_ascii=False))
 
 
 def main():
@@ -469,6 +627,9 @@ def main():
     s = sub.add_parser("suppress"); s.add_argument("campaign"); s.add_argument("items", nargs="+")
     s.add_argument("--bounced", action="store_true", help="mark matching leads as bounced")
     s.set_defaults(fn=cmd_suppress)
+
+    s = sub.add_parser("sync-suppression"); s.add_argument("campaign")
+    s.set_defaults(fn=cmd_sync_suppression)
 
     a = p.parse_args()
     a.fn(a)

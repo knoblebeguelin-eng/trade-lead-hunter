@@ -33,8 +33,8 @@ from email.utils import getaddresses, parsedate_to_datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import (Campaign, REPLY_INTENTS, STATUSES, domain_of, int_range,  # noqa: E402
-                     now, split_list)
+from _common import (DEMO_MARKER, Campaign, REPLY_INTENTS, STATUSES, domain_of,  # noqa: E402
+                     int_range, now, split_list)
 from verify_emails import FREE_MAIL_DOMAINS  # noqa: E402
 
 REPLY_FIELDS = [
@@ -607,6 +607,8 @@ def fetch_imap_raw(cfg: dict, days: int = 30, max_msgs: int = 200, folder: str =
 def cmd_fetch(a):
     c = Campaign(a.campaign)
     c.require()
+    if (c.dir / DEMO_MARKER).exists():
+        sys.exit("示例项目（.demo_campaign）仅供预览体验，禁止连接真实 IMAP 邮箱。")
     cfg = load_imap_config(c)
     raw = fetch_imap_raw(cfg, days=a.days, max_msgs=a.max, folder=a.folder)
     stats = process_messages(c, raw, self_email=cfg.get("self_email", ""))

@@ -28,6 +28,7 @@ class InstallerAndPolishTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             r = subprocess.run(
                 ["cmd.exe", "/c", str(bat), "-Project", tmp],
+                stdin=subprocess.DEVNULL,
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
             )
             self.assertEqual(r.returncode, 0, f"bat failed:\n{r.stdout}\n{r.stderr}")

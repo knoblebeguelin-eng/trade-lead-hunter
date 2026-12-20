@@ -80,7 +80,7 @@
 git clone https://github.com/knoblebeguelin-eng/trade-lead-hunter.git
 cd trade-lead-hunter
 .\install.ps1                 # Windows（加 -WithMaps 可同时安装地图采集组件）
-# ./install.sh                # macOS / Linux（加 --with-maps 可同时安装地图采集组件）
+# bash install.sh             # macOS / Linux（加 --with-maps 可同时安装地图采集组件；启动面板运行 bash start-dashboard.sh）
 ```
 
 ---

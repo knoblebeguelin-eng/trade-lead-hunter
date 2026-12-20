@@ -32,6 +32,7 @@ jobs:
         run: |
           mkdir -p dist/trade-lead-hunter
           cp -R skills examples README.md LICENSE install.ps1 install.sh start-dashboard.sh requirements-maps.txt "一键安装.bat" "启动客户面板.bat" dist/trade-lead-hunter/
+          chmod +x dist/trade-lead-hunter/install.sh dist/trade-lead-hunter/start-dashboard.sh
           cd dist && zip -r trade-lead-hunter-oneclick.zip trade-lead-hunter
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2

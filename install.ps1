@@ -22,24 +22,28 @@ $name = "trade-lead-hunter"
 $tlhHome = if ($env:TLH_HOME) { $env:TLH_HOME } else { Join-Path $HOME ".trade-lead-hunter" }
 
 function Test-PythonCandidate([string]$exe, [string[]]$prefixArgs = @()) {
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
   try {
-    $probe = "import os,sys; ok=sys.version_info>=(3,9) and os.path.exists(sys.executable); print(f'{sys.version_info.major}.{sys.version_info.minor}|{sys.executable}' if ok else ''); sys.exit(0 if ok else 1)"
+    # Metacharacter-free probe (no <, >, |, &, !, single quotes) so .bat/.cmd shims and PS 5.1 never break
+    $probe = "import os,sys; ok=sys.version_info[:2] in [(3,m) for m in range(9,40)] and os.path.exists(sys.executable); print('TLH_PY_OK',sys.version_info[0],sys.version_info[1],sys.executable) if ok else None; sys.exit(0 if ok else 1)"
     $out = & $exe @prefixArgs -c $probe 2>$null
-    if ($LASTEXITCODE -eq 0 -and $out) {
-      $line = ($out | Select-Object -Last 1).ToString().Trim()
-      if ($line -match "^(\d+\.\d+)\|(.+)$") {
-        $ver = $Matches[1]
-        $realExe = $Matches[2].Trim()
-        if ((Test-Path -LiteralPath $realExe) -and ($realExe -notmatch "\\WindowsApps\\")) {
-          return @{ Exe = $realExe; Version = $ver }
-        }
-        # Valid Microsoft Store Python (actual installed runtime resolves outside stub or has >0 size)
-        if ((Test-Path -LiteralPath $realExe) -and ((Get-Item -LiteralPath $realExe).Length -gt 0)) {
-          return @{ Exe = $realExe; Version = $ver }
+    $code = $LASTEXITCODE
+    if ($code -eq 0 -and $out) {
+      foreach ($rawLine in @($out)) {
+        $line = $rawLine.ToString().Trim()
+        if ($line -match "^TLH_PY_OK\s+(\d+)\s+(\d+)\s+(.+)$") {
+          $ver = "$($Matches[1]).$($Matches[2])"
+          $realExe = $Matches[3].Trim()
+          if (Test-Path -LiteralPath $realExe) {
+            return @{ Exe = $realExe; Version = $ver }
+          }
         }
       }
     }
-  } catch {}
+  } catch {} finally {
+    $ErrorActionPreference = $prevEap
+  }
   return $null
 }
 
@@ -72,11 +76,15 @@ function Find-Python {
 
 function Test-MapsComponent([string]$pyExe) {
   if (-not $pyExe) { return "未安装" }
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
   try {
     $code = "import os,sys; from playwright.sync_api import sync_playwright; p=sync_playwright().start(); e=p.chromium.executable_path; p.stop(); sys.exit(0 if os.path.exists(e) else 1)"
     & $pyExe -c $code 2>$null | Out-Null
     if ($LASTEXITCODE -eq 0) { return "可用" }
-  } catch {}
+  } catch {} finally {
+    $ErrorActionPreference = $prevEap
+  }
   return "未安装"
 }
 
@@ -103,36 +111,37 @@ function Write-StableLauncher([string]$stableDashboardPy, [string]$pyExe) {
     "if not exist `"%DASH%`" (",
     "  echo [需修复] 找不到已安装的面板程序：%DASH%",
     "  echo 请重新运行外贸猎客目录下的【一键安装.bat】。",
-    "  pause",
+    "  if `"%TLH_NO_PAUSE%`"==`"`" pause",
     "  exit /b 2",
     ")",
     "set `"PY_FILE=%USERPROFILE%\.trade-lead-hunter\python_path.txt`"",
     "if defined TLH_HOME set `"PY_FILE=%TLH_HOME%\python_path.txt`"",
-    "if exist `"%PY_FILE%`" (",
-    "  set /p SAVED_PY=<`"%PY_FILE%`"",
-    "  call :try_py `"%SAVED_PY%`" %* && goto :eof",
-    ")",
-    "call :try_py python %* && goto :eof",
-    "call :try_py python3 %* && goto :eof",
-    "call :try_py3 %* && goto :eof",
-    "echo [需修复] 未检测到可用的 Python 3.9+，客户面板暂无法启动。",
-    "echo 下一步：请从 https://www.python.org/downloads/ 安装 Python 3.9+（勾选 Add Python to PATH），再重新运行【一键安装.bat】。",
-    "pause",
-    "exit /b 2",
-    "",
-    ":try_py",
-    "set `"CAND=%~1`"",
-    "shift",
-    "call `"%CAND%`" -c `"import sys; sys.exit(0 if sys.version_info>=(3,9) else 1)`" >nul 2>nul",
-    "if not %errorlevel%==0 exit /b 1",
-    "call `"%CAND%`" `"%DASH%`" %1 %2 %3 %4 %5 %6 %7 %8 %9",
+    "set `"SAVED_PY=`"",
+    "if exist `"%PY_FILE%`" set /p SAVED_PY=<`"%PY_FILE%`"",
+    "set `"FOUND_PY=`"",
+    "if defined SAVED_PY call :probe_py `"%SAVED_PY%`"",
+    "if not defined FOUND_PY call :probe_py python",
+    "if not defined FOUND_PY call :probe_py python3",
+    "if not defined FOUND_PY goto :try_py_launcher",
+    "call `"%FOUND_PY%`" `"%DASH%`" %*",
     "exit /b %errorlevel%",
     "",
-    ":try_py3",
-    "call py -3 -c `"import sys; sys.exit(0 if sys.version_info>=(3,9) else 1)`" >nul 2>nul",
-    "if not %errorlevel%==0 exit /b 1",
+    ":try_py_launcher",
+    "call py -3 -c `"import sys; sys.exit(0 if sys.version_info[:2] in [(3,m) for m in range(9,40)] else 1)`" >nul 2>nul",
+    "if not %errorlevel%==0 goto :no_python",
     "call py -3 `"%DASH%`" %*",
-    "exit /b %errorlevel%"
+    "exit /b %errorlevel%",
+    "",
+    ":no_python",
+    "echo [需修复] 未检测到可用的 Python 3.9+，客户面板暂无法启动。",
+    "echo 下一步：请从 https://www.python.org/downloads/ 安装 Python 3.9+（勾选 Add Python to PATH），再重新运行【一键安装.bat】。",
+    "if `"%TLH_NO_PAUSE%`"==`"`" pause",
+    "exit /b 2",
+    "",
+    ":probe_py",
+    "call `"%~1`" -c `"import sys; sys.exit(0 if sys.version_info[:2] in [(3,m) for m in range(9,40)] else 1)`" >nul 2>nul",
+    "if %errorlevel%==0 set `"FOUND_PY=%~1`"",
+    "exit /b 0"
   )
   $batContent = ($batLines -join "`r`n") + "`r`n"
   [IO.File]::WriteAllText($launcherPath, $batContent, (New-Object System.Text.UTF8Encoding $false))
@@ -227,6 +236,8 @@ if ($wantMaps) {
   } else {
     Write-Host "`n正在安装 Playwright 与 Chromium 浏览器内核..." -ForegroundColor Yellow
     $pipOk = $false
+    $prevEap2 = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     try {
       & $py.Exe -m pip install -r (Join-Path $PSScriptRoot "requirements-maps.txt")
       if ($LASTEXITCODE -eq 0) { $pipOk = $true }
@@ -238,6 +249,7 @@ if ($wantMaps) {
         if ($LASTEXITCODE -eq 0) { $browserOk = $true }
       } catch {}
     }
+    $ErrorActionPreference = $prevEap2
     if ($pipOk -and $browserOk -and ((Test-MapsComponent $py.Exe) -eq "可用")) {
       $mapsState = "可用"
     } else {

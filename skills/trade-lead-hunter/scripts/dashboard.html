@@ -150,6 +150,14 @@ const MSG_CN = [
   [/^missing 'subject'$/, "缺少主题 subject"],
   [/^lead_id '(.*)' not found in leads.csv$/, "客户库里找不到 lead_id：$1"],
   [/^lead status is '(.*)'$/, (m,s)=>`客户状态为“${ST[s]||s}”，受保护不发送`],
+  [/^lead has unrecognized status '(.*)' \(paused until reviewed\)$/, "客户状态“$1”无法识别，已暂停进入联系队列，请先核实修改"],
+  [/^demo project is preview-only.*$/, "虚构示例项目仅允许本地预览，禁止实际发信"],
+  [/^demo placeholder domain \(\.example\): (.*)$/, "示例占位域名（.example，不可实际投递）：$1"],
+  [/^manual reply draft missing 'reply_to_id'.*$/, "人工回复草稿缺少关联的收件箱原信编号 (reply_to_id)"],
+  [/^reply_to_id '(.*)' not found in campaign inbox$/, "收件箱中不存在原信记录：$1（无法作为人工询盘回复发送）"],
+  [/^reply_to_id '(.*)' belongs to '(.*)', not '(.*)'$/, "原信 $1 属于客户 $2，与草稿绑定的 $3 不一致"],
+  [/^recipient (.*) is a referred new contact \(original sender: (.*)\); confirm referral first.*$/, "收件人 $1 是原发件人 ($2) 转交的新联系人，需确认转交关系 (confirmed_referral: yes)"],
+  [/^recipient (.*) does not match original inquiry sender \((.*)\)$/, "收件人 $1 与原询盘发件人 ($2) 不一致"],
   [/^manual reply draft must reference an incoming inquiry.*$/, "人工回复草稿必须关联一条客户询盘回信"],
   [/^already emailed (.*) on (.*) \(set followup: 1 for a follow-up\)$/, "$2 已经给 $1 发过（跟进开发信请在头信息加 followup: 1）"],
   [/^follow-up draft but no previous email logged to this address$/, "这是跟进信，但没有给该地址发过首封"],
@@ -224,28 +232,46 @@ function renderBanners(){
   const html = [];
   if(CAMP && (META.demo_campaigns||[]).includes(CAMP)){
     html.push(`<div class="demobar">
-      <span>🧪 <b>当前为虚构示例项目</b>：所有公司名称（<code>.example</code> 域名）、询盘与状态均为演示数据，非真实商业结果，仅供熟悉面板操作。</span>
-      <button class="btn danger" id="btn_del_demo">🗑️ 一键清除此示例项目</button>
+      <span>🧪 <b>当前为虚构示例项目</b>：所有公司名称（<code>.example</code> 域名）、询盘与状态均为演示数据，仅允许预览，禁止实际发信。</span>
+      <div style="display:flex;gap:6px">
+        <button class="btn" id="btn_rst_demo">🔄 重置示例</button>
+        <button class="btn danger" id="btn_del_demo">🗑️ 一键清除此示例项目</button>
+      </div>
     </div>`);
   }
   if((META.other_roots||[]).length){
     const o = META.other_roots[0];
     html.push(`<div class="legacybar">
-      <span>📂 检测到另一处目录 <code>${esc(o.path)}</code> 含有 ${o.campaigns.length} 个已有项目（${esc(o.campaigns.slice(0,3).join("、"))}），是否合并到当前统一数据目录？</span>
+      <span>📂 检测到另一处目录 <code>${esc(o.path)}</code> 含有 ${o.campaigns.length} 个未合并项目（${esc(o.campaigns.slice(0,3).join("、"))}），是否合并到当前统一数据目录？</span>
       <div style="display:flex;gap:6px"><button class="btn pri" id="btn_imp_legacy">一键导入旧目录项目</button><button class="btn" id="btn_open_dirmgr">管理目录</button></div>
     </div>`);
   }
   $("#banners").innerHTML = html.join("");
+  if($("#btn_rst_demo")) $("#btn_rst_demo").onclick = async()=>{
+    const pre = await api("/api/demo/reset", {name:CAMP, confirm:false});
+    const c = pre.counts || {};
+    if(!confirm(`确定重置该虚构示例项目？\n将被覆盖的当前数据量：${c.leads||0} 位客户、${c.drafts||0} 封草稿、${c.replies||0} 条回信记录。\n重置后将恢复为初始的 3 位示例客户。`)) return;
+    await api("/api/demo/reset", {name:CAMP, confirm:true});
+    toast("示例项目已恢复为初始数据"); await render();
+  };
   if($("#btn_del_demo")) $("#btn_del_demo").onclick = async()=>{
     if(!confirm("确定清除该虚构示例项目？不会影响您的任何真实项目。")) return;
     await api("/api/demo/delete", {name:CAMP});
     toast("示例项目已清除"); await init();
   };
-  if($("#btn_imp_legacy")) $("#btn_imp_legacy").onclick = async()=>{
-    const r = await api("/api/root/import_legacy", {source_root:META.other_roots[0].path});
-    toast(`已导入 ${r.imported.length} 个项目`); await init(r.imported[0]);
-  };
+  if($("#btn_imp_legacy")) $("#btn_imp_legacy").onclick = async()=>handleLegacyImport(META.other_roots[0].path);
   if($("#btn_open_dirmgr")) $("#btn_open_dirmgr").onclick = openDataDirDrawer;
+}
+
+async function handleLegacyImport(sourcePath){
+  const r = await api("/api/root/import_legacy", {source_root:sourcePath});
+  if((r.skipped||[]).length){
+    const detail = r.skipped.map(s=>`• ${s.name}：${s.reason}\n  来源：${s.source}\n  目标：${s.target}`).join("\n");
+    alert(`已导入 ${r.imported.length} 个项目，跳过 ${r.skipped.length} 个同名项目：\n\n${detail}`);
+  } else {
+    toast(`已导入 ${r.imported.length} 个项目（原目录已保留作备份）`);
+  }
+  await init(r.imported[0] || CAMP);
 }
 
 function renderEmptyWelcome(){
@@ -264,7 +290,11 @@ function renderEmptyWelcome(){
       <button class="btn" id="w_copy">📋 一键复制上述中文指令</button>
     </div>`;
   $("#w_new").onclick = openNewCampaignModal;
-  $("#w_demo").onclick = async()=>{ const r = await api("/api/demo/create", {}); toast("已加载虚构示例项目"); await init(r.name) };
+  $("#w_demo").onclick = async()=>{
+    const r = await api("/api/demo/create", {});
+    toast(r.already_existed ? "已打开现有示例项目（保留您之前的修改）" : "已加载虚构示例项目");
+    await init(r.name);
+  };
   $("#w_dir").onclick = openDataDirDrawer;
   $("#w_copy").onclick = ()=>copyText(sampleCmd, "AI 搜客指令已复制，可直接粘贴到 Claude Code / Codex / Antigravity");
 }
@@ -298,7 +328,7 @@ function openDataDirDrawer(){
     try{ const r = await api("/api/root/switch", {path:$("#dd_path").value}); toast("已切换默认数据目录"); closeDrawer(); await init(r.selected) }catch(e){ toast(e.message) }
   };
   document.querySelectorAll("button[data-imp]").forEach(b=>b.onclick=async()=>{
-    const r = await api("/api/root/import_legacy", {source_root:b.dataset.imp}); toast(`已导入 ${r.imported.length} 个项目`); closeDrawer(); await init(r.imported[0]);
+    closeDrawer(); await handleLegacyImport(b.dataset.imp);
   });
   document.querySelectorAll("button[data-sw]").forEach(b=>b.onclick=async()=>{
     const r = await api("/api/root/switch", {path:b.dataset.sw}); toast("已切换数据目录"); closeDrawer(); await init(r.selected);
@@ -321,7 +351,11 @@ function openAiPromptDrawer(){
     <h3 style="margin-top:14px">2. 让 AI 给优质客户写个性化开发信并预演检查</h3><pre>${esc(cmdDraft)}</pre><button class="btn" data-cp="${esc(cmdDraft)}">📋 复制写开发信指令</button>
     <h3 style="margin-top:14px">3. 让 AI 同步收件箱并分析客户回信</h3><pre>${esc(cmdInbox)}</pre><button class="btn" data-cp="${esc(cmdInbox)}">📋 复制查回信指令</button>`);
   $("#cp_path").onclick = ()=>copyText(p, "项目绝对路径已复制");
-  $("#cp_demo").onclick = async()=>{ const r = await api("/api/demo/create", {}); closeDrawer(); toast("已加载虚构示例项目"); await init(r.name) };
+  $("#cp_demo").onclick = async()=>{
+    const r = await api("/api/demo/create", {}); closeDrawer();
+    toast(r.already_existed ? "已打开现有示例项目（保留您之前的修改）" : "已加载虚构示例项目");
+    await init(r.name);
+  };
   document.querySelectorAll("button[data-cp]").forEach(b=>b.onclick=()=>copyText(b.dataset.cp, "指令已复制，可直接粘贴给 AI 助手"));
 }
 
@@ -482,12 +516,20 @@ function drawLeadsStage(){
     <th style="width:32px"><input type="checkbox" id="chk_all"></th>
     ${[["grade","分级"],["score","分数"],["company","公司 / 官网"],["country","国家"],["category","类型"],["emails","邮箱与域名收信检测"],["status","跟进状态 / 意向"],["updated_at","更新时间"]].map(([k,l])=>`<th data-k="${k}">${l}${SORT.k===k?(SORT.d>0?" ▲":" ▼"):""}</th>`).join("")}
   </tr></thead><tbody id="tb"></tbody></table></div>`;
+  const fmtEmails = r => {
+    if(!r.emails) return '<span class="muted">-</span>';
+    const bset = new Set((r._blocked_emails||"").toLowerCase().split(";").filter(Boolean));
+    return `<div>${ecBadge(r.email_check)}</div>` + r.emails.split(";").slice(0,4).map(e=>{
+      const isB = bset.has(e.trim().toLowerCase());
+      return esc(e) + (isB ? ' <span class="badge b-err" title="该具体邮箱已在退订/退信黑名单中">🚫 已限制</span>' : "");
+    }).join("<br>");
+  };
   $("#tb").innerHTML = rows.map(r=>`<tr data-id="${esc(r.id)}">
     <td><input type="checkbox" class="rchk" data-id="${esc(r.id)}" ${SELECTED.has(r.id)?"checked":""}></td>
     <td>${grade(r.grade)}</td><td>${esc(r.score)||'<span class="muted">-</span>'}</td>
     <td><b>${esc(r.company)}</b><div class="muted small">${esc(r.website)}</div></td>
     <td>${esc(r.country)}<div class="muted small">${esc(r.city)}</div></td><td class="small">${esc(r.category)}</td>
-    <td class="small">${r.emails ? `<div>${ecBadge(r.email_check)}</div>` + esc(r.emails).split(";").slice(0,3).join("<br>") : '<span class="muted">-</span>'}</td>
+    <td class="small">${fmtEmails(r)}</td>
     <td>${stTag(r.status)}<div style="margin-top:3px">${intentBadge(r.reply_intent)}</div></td>
     <td class="small muted">${esc(r.updated_at)}</td></tr>`).join("") || `<tr><td colspan="9" class="empty">没有符合筛选条件的客户</td></tr>`;
   document.querySelectorAll("th[data-k]").forEach(th=>th.onclick=()=>{const k=th.dataset.k;SORT={k,d:SORT.k===k?-SORT.d:(k==="score"?-1:1)};drawLeadsStage()});
@@ -635,14 +677,19 @@ function openImportDrawer(){
         $("#imp_diag").innerHTML = `<div class="errbox"><b>未导入任何记录（跳过 ${st.skipped} 行）</b>。您的输入已保留，请修正后重试：<ul style="margin:6px 0 0;padding-left:20px">${failList}</ul></div>`;
         return;
       }
-      if(st.skipped > 0){
-        const failList = (st.failed_rows||[]).slice(0,10).map(f=>`<li>第 ${f.row} 行：${esc(f.reason)}（<code>${esc(f.sample)}</code>）</li>`).join("");
-        $("#imp_diag").innerHTML = `<div class="note">已导入 <b>${succeeded}</b> 条（新增 ${st.added}，合并 ${st.merged}，重复未变 ${st.unchanged}），但有 <b>${st.skipped} 行跳过</b>：<ul style="margin:6px 0 0;padding-left:20px">${failList}</ul></div>`;
+      const warnRows = st.warnings || [];
+      const suppAddrs = st.suppressed_emails || [];
+      if(st.skipped > 0 || warnRows.length > 0){
+        const failList = (st.failed_rows||[]).slice(0,10).map(f=>`<li>第 ${f.row} 行跳过：${esc(f.reason)}（<code>${esc(f.sample)}</code>）</li>`).join("");
+        const warnList = warnRows.slice(0,10).map(w=>`<li>第 ${w.row} 行提醒：${esc(w.reason)}（<code>${esc(w.sample)}</code>）</li>`).join("");
+        const suppNote = suppAddrs.length ? `<div style="margin-top:6px">🚫 已将原表中标记退订/退信的具体邮箱写入黑名单：<code>${esc(suppAddrs.join(", "))}</code></div>` : "";
+        $("#imp_diag").innerHTML = `<div class="note">已处理 <b>${succeeded}</b> 条（新增 ${st.added}，合并 ${st.merged}，未变 ${st.unchanged}）${st.skipped?`，跳过 <b>${st.skipped}</b> 行`:""}：<ul style="margin:6px 0 0;padding-left:20px">${failList}${warnList}</ul>${suppNote}</div>`;
         LEADS = await api(q("/api/leads")); drawLeadsStage();
-        toast(`已处理 ${succeeded} 条，另有 ${st.skipped} 行跳过（详见面板说明）`);
+        toast(`已处理 ${succeeded} 条，另有提示信息请查看抽屉`);
         return;
       }
-      toast(`导入完成：新增 ${st.added}，合并 ${st.merged}，重复跳过 ${st.unchanged}`);
+      const suppMsg = suppAddrs.length ? `（已同步限制退订邮箱：${suppAddrs.join(", ")}）` : "";
+      toast(`导入完成：新增 ${st.added}，合并 ${st.merged}，重复跳过 ${st.unchanged}${suppMsg}`);
       closeDrawer(); leadsView();
     }catch(e){
       $("#imp_diag").innerHTML = `<div class="errbox"><b>无法导入：</b>${esc(e.message)}</div>`;
@@ -653,10 +700,13 @@ function openImportDrawer(){
 async function openLead(id){
   const r = LEADS.find(x=>x.id===id); if(!r) return;
   const blocked = r.status==="unsubscribed" || r.status==="bounced";
+  const isReplied = ["replied","meeting","won"].includes(r.status);
+  const blockedAddrs = (r._blocked_emails||"").split(";").filter(Boolean);
   const show = ["website","contact_page","linkedin","facebook","instagram","twitter","youtube","tiktok","rating","reviews","source","source_url","verified","email_check_detail","reply_summary","created_at","updated_at"];
   const urlish = new Set(["website","contact_page","linkedin","facebook","instagram","twitter","youtube","tiktok","source_url"]);
   openDrawer(r.company||r.id, `
-    ${blocked?`<div class="errbox">🚫 该客户当前为<b>“${esc(ST[r.status])}”</b>状态，受联系黑名单保护，系统已禁止向其生成或发送开发信。</div>`:""}
+    ${blocked?`<div class="errbox">🚫 该客户当前为<b>“${esc(ST[r.status])}”</b>状态，受联系黑名单保护，系统已禁止向其生成或发送开发信。</div>`
+      :(blockedAddrs.length?`<div class="note">⚠️ 该公司有多个联系人，其中以下具体邮箱受退订/退信黑名单限制（不会向其发信）：<code>${esc(blockedAddrs.join(", "))}</code></div>`:"")}
     <div class="kv">${show.filter(k=>r[k]).map(k=>`<b>${FIELD_CN[k]||k}</b><div>${urlish.has(k)?link(r[k]):k==="source"?esc(SRC[r[k]]||r[k]):k==="verified"?esc(VER[r[k]]||r[k]):esc(r[k]).split(";").join("<br>")}</div>`).join("")}</div>
     <h3>基本资料与联系方式</h3>
     <div class="edit2">
@@ -686,20 +736,24 @@ async function openLead(id){
       <span></span><div style="display:flex;gap:8px"><button class="btn pri" id="save">💾 保存修改</button></div>
     </div>
     <h3>官网文字快照 <span class="muted small">（AI 打分依据）</span></h3><pre id="snap">加载中…</pre>`,
-    `<button class="btn" id="act_ver">🛡️ 检测域名收信</button>${blocked?"":`<button class="btn pri" id="act_draft">✉️ 写开发信</button>`}<button class="btn danger" id="act_del">删除</button>`);
+    `<button class="btn" id="act_ver">🛡️ 检测域名收信</button>${blocked?"":(isReplied?`<button class="btn pri" id="act_goto_inbox">💬 查看原信并人工回复</button>`:`<button class="btn pri" id="act_draft">✉️ 写开发信</button>`)}<button class="btn danger" id="act_del">删除</button>`);
   $("#act_ver").onclick = async()=>{
     toast("正在检测该客户域名收信配置…");
     await api(q("/api/verify"), {ids:[r.id]});
     LEADS = await api(q("/api/leads")); drawLeadsStage(); openLead(r.id); toast("域名收信检测已更新");
   };
+  if($("#act_goto_inbox")) $("#act_goto_inbox").onclick = async()=>{
+    closeDrawer(); TAB="inbox";
+    document.querySelectorAll("#tabs button").forEach(x=>x.classList.toggle("on",x.dataset.t==="inbox"));
+    await inboxView();
+  };
   if($("#act_draft")) $("#act_draft").onclick = async()=>{
-    const isReplied = ["replied","meeting","won"].includes(r.status);
-    const firstEmail = (r.emails||"").split(";")[0] || "";
+    const bset = new Set(blockedAddrs.map(x=>x.toLowerCase()));
+    const firstEmail = (r.emails||"").split(";").find(x=>x && !bset.has(x.trim().toLowerCase())) || "";
     try{
       const res = await api(q("/api/draft/create"), {
-        kind: isReplied ? "reply" : "cold",
-        lead_id:r.id, to:firstEmail, subject: isReplied ? `Re: Inquiry for ${r.company||r.id}` : `Inquiry for ${r.company||r.id}`,
-        body:`Hi ${r.contact_name||(r.company+" team")},\n\n${r.hook&&!isReplied?("I noticed: "+r.hook+"\n\n"):""}Would a price list or sample catalog be useful for your team?\n\nBest regards,\n`
+        kind:"cold", lead_id:r.id, to:firstEmail, subject:`Inquiry for ${r.company||r.id}`,
+        body:`Hi ${r.contact_name||(r.company+" team")},\n\n${r.hook?("I noticed: "+r.hook+"\n\n"):""}Would a price list or sample catalog be useful for your team?\n\nBest regards,\n`
       });
       toast("已创建草稿："+res.name);
       TAB="drafts"; document.querySelectorAll("#tabs button").forEach(x=>x.classList.toggle("on",x.dataset.t==="drafts"));
@@ -830,13 +884,15 @@ async function openReply(rid){
   const [d, leadsNow] = await Promise.all([api(q(`/api/reply?id=${encodeURIComponent(rid)}`)), api(q("/api/leads"))]);
   const lead = leadsNow.find(l=>l.id===d.lead_id);
   const blocked = d.intent==="unsubscribe" || d.intent==="bounce" || (lead && ["unsubscribed","bounced"].includes(lead.status));
+  const referredList = (d.extracted_contacts||"").split(";").map(x=>x.trim()).filter(Boolean);
+  const rcptOptions = [d.from_email, ...referredList.filter(x=>x.toLowerCase()!==(d.from_email||"").toLowerCase())];
   openDrawer(`${d.company||d.lead_id} · 客户回信详情`, `
     ${blocked?`<div class="errbox">🚫 该联系人已触发<b>退订或退信保护</b>（地址已写入黑名单），禁止创建回复草稿。</div>`:""}
     <div class="kv">
       <b>发件人</b><div>${esc(d.from_name)} &lt;${esc(d.from_email)}&gt;</div>
       <b>收信时间</b><div>${esc(d.received_at)}</div>
       <b>主题</b><div>${esc(d.subject)}</div>
-      ${d.extracted_contacts?`<b>提取新联系人</b><div class="ok">${esc(d.extracted_contacts)}（已自动置顶加入该客户邮箱）</div>`:""}
+      ${referredList.length?`<b>提取转交新联系人</b><div class="ok">${esc(referredList.join("; "))}（若需向新联系人发信，生成草稿时将要求人工二次确认）</div>`:""}
     </div>
     <h3>客户真实回信内容 <span class="muted small">（已剥离我方历史引用）</span></h3>
     <pre>${esc(d.clean_body||d.body)}</pre>
@@ -845,6 +901,7 @@ async function openReply(rid){
       <b>意向分类</b><select id="ri_int">${Object.entries(INTENT_CN).map(([k,v])=>`<option value="${k}" ${d.intent===k?"selected":""}>${esc(v)}</option>`).join("")}</select>
       <b>意向摘要</b><input id="ri_sum" value="${esc(d.summary)}">
       <b>同步改客户状态</b><select id="ri_st"><option value="">自动按意向更新</option>${["replied","meeting","won","unsubscribed","bounced","skip"].map(s=>`<option value="${s}">${esc(ST[s])}</option>`).join("")}</select>
+      ${!blocked&&rcptOptions.length>1?`<b>回复收件人</b><select id="ri_to">${rcptOptions.map((a,i)=>`<option value="${esc(a)}">${esc(a)}${i===0?"（原发件人）":"（转交新联系人，需确认）"}</option>`).join("")}</select>`:""}
       <span></span><div style="display:flex;flex-wrap:wrap;gap:8px">
         <button class="btn pri" id="ri_save">💾 保存意向判定</button>
         ${blocked?"":`<button class="btn" id="ri_reply">✉️ 生成人工询盘回复草稿（独立队列）</button>`}
@@ -858,17 +915,19 @@ async function openReply(rid){
     }catch(e){ toast(e.message) }
   };
   const makeReplyParts = ()=>{
-    const to = (d.extracted_contacts||"").split(";")[0] || d.from_email;
+    const to = ($("#ri_to") ? $("#ri_to").value : d.from_email) || "";
+    const isRef = to.toLowerCase() !== (d.from_email||"").toLowerCase();
     const subj = /^re:/i.test(d.subject||"") ? d.subject : "Re: "+(d.subject||"Inquiry");
-    const body = `Hi ${d.from_name||"there"},\n\nThank you for your reply and interest. Please find the requested details below:\n\n- \n\nBest regards,\n`;
-    return {to, subj, body};
+    const body = `Hi ${isRef?"there":(d.from_name||"there")},\n\nThank you for ${isRef?("the referral from "+(d.from_email||"your colleague")):"your reply and interest"}. Please find the requested details below:\n\n- \n\nBest regards,\n`;
+    return {to, isRef, subj, body};
   };
   if($("#ri_reply")) $("#ri_reply").onclick = async()=>{
-    const {to, subj, body} = makeReplyParts();
+    const {to, isRef, subj, body} = makeReplyParts();
+    if(isRef && !confirm(`收件人 ${to} 是由原发件人 (${d.from_email}) 转交的新联系人。\n确定已核实邮件内容并向该新联系人创建人工回复草稿吗？`)) return;
     try{
       const res = await api(q("/api/draft/create"), {
         kind:"reply", reply_to_id:rid, in_reply_to:d.message_id||"",
-        lead_id:d.lead_id, to, subject:subj, body,
+        lead_id:d.lead_id, to, subject:subj, body, confirmed_referral:isRef,
       });
       toast("已生成人工询盘回复草稿（不混入批量开发信队列）");
       TAB="drafts"; document.querySelectorAll("#tabs button").forEach(x=>x.classList.toggle("on",x.dataset.t==="drafts"));
@@ -894,11 +953,20 @@ async function suppView(){
   const list = await api(q("/api/suppression"));
   $("#view").innerHTML = `
     <div class="panel"><h3>添加到退订 / 联系限制黑名单</h3>
-      <div class="toolbar"><input id="sitem" placeholder="邮箱，如 a@b.com；或整个域名，如 @b.com" style="min-width:340px"><button class="btn pri" id="sadd">添加</button></div>
+      <div class="toolbar">
+        <input id="sitem" placeholder="邮箱，如 a@b.com；或整个域名，如 @b.com" style="min-width:320px">
+        <button class="btn pri" id="sadd">添加</button>
+        <button class="btn" id="ssync">🛡️ 补查已导入旧数据的退订与异常状态</button>
+      </div>
       <p class="muted small">名单作为独立的联系限制生效：无论是否绑定客户编号、无论是开发信跟进还是人工回复草稿，名单内的邮箱和域名一律拦截。</p></div>
     <div class="panel"><h3>当前黑名单（${list.length}）</h3>
       ${list.map(i=>`<div style="display:flex;gap:10px;align-items:center;padding:4px 0;border-bottom:1px solid var(--line)"><span style="flex:1">${esc(i)}</span><button class="btn danger" data-i="${esc(i)}">解除限制</button></div>`).join("")||'<span class="muted">空</span>'}</div>`;
   $("#sadd").onclick = async()=>{ try{ await api(q("/api/suppress"),{item:$("#sitem").value}); toast("已加入黑名单"); suppView() }catch(e){ toast(e.message) } };
+  $("#ssync").onclick = async()=>{
+    const r = await api(q("/api/suppression/sync"), {});
+    toast(`补查完成：新写入限制邮箱 ${(r.newly_suppressed_emails||[]).length} 个，转换中文状态 ${r.normalized_status} 条，暂停未知状态 ${r.paused_unknown_status} 条`);
+    suppView();
+  };
   document.querySelectorAll("button[data-i]").forEach(b=>b.onclick=async()=>{ if(!confirm("确定解除该地址的退订限制？解除后可能再次给对方发信。")) return; await api(q("/api/unsuppress"),{item:b.dataset.i}); suppView() });
 }
 

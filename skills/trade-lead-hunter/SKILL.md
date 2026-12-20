@@ -157,9 +157,11 @@ opt-out footer, and logs to `sent_log.csv` while updating lead status to `sent`.
   the buyer's exact message yourself, refine intent/summary with
   `inbox.py set-intent <c> <reply_id> --intent ... --summary "..." [--status meeting]`, and if the
   buyer asked a question or requested a quote (and is NOT unsubscribed/bounced), draft a **manual
-  inquiry reply** (`drafts/reply_<id>.md` with `kind: reply`, `reply_to_id: <reply_id>`, and
-  `in_reply_to: <message_id>` in front matter). Manual inquiry replies are strictly isolated from
-  the batch cold-email queue: preview/send them with `send.py <c> --replies [--send]`.
+  inquiry reply** (`drafts/reply_<id>.md` with `kind: reply`, `reply_to_id: <reply_id>`,
+  `in_reply_to: <message_id>`, and if replying to a referred colleague from `extracted_contacts`
+  after user confirmation, `confirmed_referral: yes` in front matter). Manual inquiry replies are
+  strictly isolated from the batch cold-email queue: preview/send them with
+  `send.py <c> --replies [--send]`.
 - **Visual CRM dashboard (中文客户管理面板)**:
   `python "<SKILL_DIR>/scripts/dashboard.py" --root trade-leads` opens http://127.0.0.1:8765 —
   create campaigns, add/import/batch-edit/delete leads, switch between list table and **Sales Kanban
@@ -173,7 +175,7 @@ opt-out footer, and logs to `sent_log.csv` while updating lead status to `sent`.
 
 | Script | Purpose |
 |---|---|
-| `leads.py init/add/import/update/list/show/stats/export/delete/suppress` | Lead database (CSV), dedupe by domain |
+| `leads.py root/init/add/import/update/list/show/stats/export/delete/suppress/sync-suppression` | Lead database (CSV), dedupe by domain, legacy unsubscribe backfill |
 | `enrich.py` | Crawl websites → emails, phones, socials, page snapshot |
 | `verify_emails.py` | Independent email verifier (syntax, typo, disposable, DNS MX / Null-MX) |
 | `maps_scraper.py` | Google Maps search → business listings (optional, Playwright) |

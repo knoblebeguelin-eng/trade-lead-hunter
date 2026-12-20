@@ -44,6 +44,86 @@ STATUSES = [
 # Fields holding ';'-separated lists that should be merged (union) rather than overwritten.
 LIST_FIELDS = {"emails", "phones", "whatsapp"}
 
+MIGRATED_MARKER = ".migrated_to.json"
+DEMO_MARKER = ".demo_campaign"
+
+STATUS_ALIASES = {
+    "新线索": "new", "新建": "new", "待处理": "new", "未联系": "new",
+    "已补全": "enriched", "已抓取": "enriched",
+    "已打分": "scored", "已评级": "scored",
+    "已写信": "drafted", "已起草": "drafted", "草稿": "drafted",
+    "已发送": "sent", "已发信": "sent", "已联系": "sent",
+    "已回复": "replied", "已回信": "replied",
+    "约谈中": "meeting", "沟通中": "meeting", "跟进中": "meeting", "洽谈中": "meeting",
+    "已成交": "won", "成交": "won",
+    "退信": "bounced", "已退信": "bounced", "弹回": "bounced", "bounce": "bounced", "hardbounce": "bounced",
+    "已退订": "unsubscribed", "退订": "unsubscribed", "要求退订": "unsubscribed", "取消订阅": "unsubscribed",
+    "拒收": "unsubscribed", "黑名单": "unsubscribed", "拉黑": "unsubscribed",
+    "unsubscribe": "unsubscribed", "optout": "unsubscribed", "donotcontact": "unsubscribed", "dnc": "unsubscribed",
+    "不合适": "skip", "跳过": "skip", "排除": "skip", "忽略": "skip", "skipped": "skip",
+    "抓取失败": "error", "错误": "error", "失败": "error", "failed": "error",
+}
+
+
+class AmbiguousCampaignError(RuntimeError):
+    """Raised when both CWD and unified data_root contain unmigrated campaigns of the same name."""
+
+
+def normalize_status(val: str) -> tuple[str, bool]:
+    s = (val or "").strip()
+    if not s:
+        return "", True
+    low = s.lower()
+    if low in STATUSES:
+        return low, True
+    if low in STATUS_ALIASES:
+        return STATUS_ALIASES[low], True
+    compact = re.sub(r"[\s_\-()（）]+", "", low)
+    if compact in STATUSES:
+        return compact, True
+    if compact in STATUS_ALIASES:
+        return STATUS_ALIASES[compact], True
+    return s, False
+
+
+def normalize_grade(val: str) -> tuple[str, bool]:
+    s = (val or "").strip()
+    if not s or s == "-":
+        return "", True
+    m = re.fullmatch(r"([A-Da-d])\s*(?:级|类|档)?", s)
+    if m:
+        return m.group(1).upper(), True
+    return s, False
+
+
+def normalize_score(val: str) -> tuple[str, bool]:
+    s = (val or "").strip()
+    if not s or s == "-":
+        return "", True
+    m = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)\s*(?:分|pts?|points?|/\s*100)?", s, re.I)
+    if not m:
+        return s, False
+    try:
+        num = float(m.group(1))
+    except ValueError:
+        return s, False
+    if num != num or not (0.0 <= num <= 100.0):
+        return s, False
+    return (str(int(num)) if num == int(num) else str(round(num, 2))), True
+
+
+def safe_score_float(val: str, default: float = -1.0) -> float:
+    canon, ok = normalize_score(val)
+    if ok and canon:
+        return float(canon)
+    m = re.search(r"[+-]?\d+(?:\.\d+)?", str(val or ""))
+    if m:
+        try:
+            return float(m.group(0))
+        except ValueError:
+            pass
+    return default
+
 
 def now() -> str:
     return _dt.datetime.now().replace(microsecond=0).isoformat(sep=" ")
@@ -211,25 +291,86 @@ def set_data_root(new_root: str | os.PathLike) -> Path:
     return root
 
 
+def record_migration(src_dir: Path, dest_dir: Path) -> None:
+    src_res = src_dir.resolve()
+    dest_res = dest_dir.resolve()
+    payload = {"source": str(src_res), "target": str(dest_res), "migrated_at": now()}
+    try:
+        (src_res / MIGRATED_MARKER).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+    cfg = load_app_config()
+    migs = dict(cfg.get("migrations") or {})
+    migs[str(src_res).lower()] = str(dest_res)
+    save_app_config({"migrations": migs})
+
+
+def get_migration_target(camp_dir: Path) -> Path | None:
+    res = camp_dir.resolve()
+    marker = res / MIGRATED_MARKER
+    if marker.exists():
+        try:
+            t = Path(json.loads(marker.read_text(encoding="utf-8")).get("target", "")).resolve()
+            if t != res and (t / "leads.csv").exists():
+                return t
+        except Exception:
+            pass
+    cfg = load_app_config()
+    migs = cfg.get("migrations") or {}
+    t_raw = migs.get(str(res).lower())
+    if t_raw:
+        t = Path(t_raw).resolve()
+        if t != res and (t / "leads.csv").exists():
+            return t
+    return None
+
+
 def resolve_campaign_dir(path: str | os.PathLike) -> Path:
     p = Path(path).expanduser()
     if p.is_absolute():
         return p.resolve()
-    cwd_target = (Path.cwd() / p).resolve()
-    if (cwd_target / "leads.csv").exists():
-        register_recent_root(cwd_target.parent)
-        return cwd_target
     parts = p.parts
-    if len(parts) == 1 and parts[0] not in (".", ".."):
-        return (get_data_root() / parts[0]).resolve()
-    if len(parts) == 2 and parts[0].lower() == "trade-leads":
-        return (get_data_root() / parts[1]).resolve()
-    return cwd_target
+    is_standard_rel = (
+        (len(parts) == 1 and parts[0] not in (".", ".."))
+        or (len(parts) == 2 and parts[0].lower() == "trade-leads")
+    )
+    if not is_standard_rel:
+        cwd_target = (Path.cwd() / p).resolve()
+        mig = get_migration_target(cwd_target)
+        return mig if mig else cwd_target
+
+    camp_name = parts[0] if len(parts) == 1 else parts[1]
+    unified_target = (get_data_root() / camp_name).resolve()
+    # Check both ./<camp_name> and ./trade-leads/<camp_name> in CWD
+    cwd_candidates = []
+    for cand in ((Path.cwd() / p).resolve(), (Path.cwd() / "trade-leads" / camp_name).resolve()):
+        if cand != unified_target and cand not in cwd_candidates and (cand / "leads.csv").exists():
+            cwd_candidates.append(cand)
+
+    for cwd_cand in cwd_candidates:
+        mig = get_migration_target(cwd_cand)
+        if mig:
+            return mig  # seamlessly redirect old workspace relative path to migrated target!
+        if (unified_target / "leads.csv").exists():
+            raise AmbiguousCampaignError(
+                f"检测到同名项目“{camp_name}”同时存在于两处未合并目录，已停止操作以防读错名单：\n"
+                f"  1. 统一数据目录: {unified_target}\n"
+                f"  2. 当前工作区目录: {cwd_cand}\n"
+                f"请传入明确的完整绝对路径，或在客户面板“📁 数据目录”中完成迁移选择。"
+            )
+        register_recent_root(cwd_cand.parent)
+        return cwd_cand
+
+    return unified_target
 
 
 class Campaign:
     def __init__(self, path: str | os.PathLike):
-        self.dir = resolve_campaign_dir(path)
+        try:
+            self.dir = resolve_campaign_dir(path)
+        except AmbiguousCampaignError as e:
+            sys.exit(str(e))
+        self.stale_backup_target = get_migration_target(self.dir)
         self.leads_csv = self.dir / "leads.csv"
         self.pages = self.dir / "pages"
         self.drafts = self.dir / "drafts"
@@ -254,6 +395,11 @@ class Campaign:
             )
 
     def require(self) -> None:
+        if self.stale_backup_target:
+            sys.exit(
+                f"当前路径是已迁移项目的旧备份副本：{self.dir}\n"
+                f"请改用迁移后的正式项目目录：{self.stale_backup_target}"
+            )
         if not self.leads_csv.exists():
             sys.exit(f"Campaign not initialised: {self.dir}\nRun: leads.py init \"{self.dir}\"")
 
@@ -311,11 +457,19 @@ def is_suppressed(email: str, suppressed: set[str]) -> bool:
     return email in suppressed or ("@" + dom) in suppressed or dom in suppressed
 
 
-def merge_lead(existing: dict, new: dict, overwrite: bool = False) -> bool:
-    """Merge `new` into `existing`. Returns True if anything changed."""
+def merge_lead(
+    existing: dict, new: dict, overwrite: bool = False, suppressed: set[str] | None = None,
+) -> bool:
+    """Merge `new` into `existing`. Sticky unsubscribe always wins over ordinary statuses."""
     changed = False
+    old_st = existing.get("status", "") or ""
+    new_st = (new.get("status") or "").strip()
+    supp = suppressed or set()
+    old_emails = split_list(existing.get("emails", ""))
+    was_email_only_unsub = bool(old_emails) and all(is_suppressed(e, supp) for e in old_emails)
+
     for k, v in new.items():
-        if k in ("id", "created_at") or v is None:
+        if k in ("id", "created_at", "status") or v is None:
             continue
         v = str(v).strip()
         if not v:
@@ -326,32 +480,117 @@ def merge_lead(existing: dict, new: dict, overwrite: bool = False) -> bool:
             if merged != old:
                 existing[k] = merged
                 changed = True
+        elif k == "reply_intent" and old_st == "unsubscribed" and v != "unsubscribe":
+            continue  # ordinary import cannot clear unsubscribe intent
         elif overwrite or not old:
             if old != v:
                 existing[k] = v
                 changed = True
+
+    # Status merge with strict unsubscribe priority & multi-contact awareness
+    all_emails = split_list(existing.get("emails", ""))
+    blocked_emails = [e for e in all_emails if is_suppressed(e, supp)]
+    active_emails = [e for e in all_emails if not is_suppressed(e, supp)]
+    if blocked_emails and active_emails:
+        # Put active contacts first so multi-contact companies see non-suppressed first
+        reordered = join_list(active_emails + blocked_emails)
+        if reordered != existing.get("emails", ""):
+            existing["emails"] = reordered
+            changed = True
+
+    if old_st == "unsubscribed":
+        # Ordinary re-import of the same email or a company-wide unsubscribe NEVER clears unsubscribed.
+        # Only if previous unsubscribe was solely for specific suppressed email(s) and a DIFFERENT
+        # non-suppressed colleague email is now added to the same company, keep blocked email tagged
+        # and allow remaining active colleague(s) to stay contactable (order-independent import).
+        if was_email_only_unsub and active_emails and new_st != "unsubscribed":
+            existing["status"] = new_st or "new"
+            tag = f"受退订限制邮箱: {', '.join(blocked_emails)}"
+            if tag not in (existing.get("notes") or ""):
+                existing["notes"] = (existing["notes"] + " | " + tag) if existing.get("notes") else tag
+            changed = True
+    elif new_st == "unsubscribed":
+        if not active_emails:
+            if old_st != "unsubscribed":
+                existing["status"] = "unsubscribed"
+                changed = True
+        else:
+            # Multi-contact company: specific unsubscribed email is in suppression.txt, active contacts remain
+            tag = f"受退订限制邮箱: {', '.join(blocked_emails)}"
+            if tag not in (existing.get("notes") or ""):
+                existing["notes"] = (existing["notes"] + " | " + tag) if existing.get("notes") else tag
+                changed = True
+    elif new_st == "bounced":
+        if not active_emails and old_st not in ("won", "meeting", "replied"):
+            if old_st != "bounced":
+                existing["status"] = "bounced"
+                changed = True
+        elif blocked_emails and active_emails:
+            tag = f"退信失效邮箱: {', '.join(blocked_emails)}"
+            if tag not in (existing.get("notes") or ""):
+                existing["notes"] = (existing["notes"] + " | " + tag) if existing.get("notes") else tag
+                changed = True
+    elif new_st:
+        if overwrite or not old_st:
+            if old_st != new_st:
+                existing["status"] = new_st
+                changed = True
+
     if changed:
         existing["updated_at"] = now()
     return changed
 
 
-def upsert(rows: list[dict], new: dict, overwrite: bool = False) -> tuple[str, str]:
-    """Insert or merge a lead. Returns (id, 'added'|'merged'|'unchanged')."""
+def upsert(
+    rows: list[dict], new: dict, overwrite: bool = False, campaign: Campaign | None = None,
+) -> tuple[str, str]:
+    """Insert or merge a lead. Writes suppression FIRST if the incoming record is unsubscribed/bounced."""
     new = {k: ("" if v is None else str(v).strip()) for k, v in new.items()}
+    if new.get("status"):
+        st_canon, st_ok = normalize_status(new["status"])
+        if st_ok:
+            new["status"] = st_canon
+    if new.get("grade"):
+        gr_canon, gr_ok = normalize_grade(new["grade"])
+        if gr_ok:
+            new["grade"] = gr_canon
+    if new.get("score"):
+        sc_canon, sc_ok = normalize_score(new["score"])
+        if sc_ok:
+            new["score"] = sc_canon
+
     if new.get("website"):
         new["website"] = normalize_url(new["website"])
         new.setdefault("domain", "")
         if not new["domain"]:
             d = domain_of(new["website"])
             new["domain"] = "" if is_platform(d) else d
+
+    # Step 1: Write specific unsubscribed / bounced email(s) to suppression.txt FIRST!
+    incoming_unsub = (new.get("status") == "unsubscribed" or new.get("reply_intent") == "unsubscribe")
+    incoming_bounce = (new.get("status") == "bounced" or new.get("reply_intent") == "bounce")
+    if campaign is not None and (incoming_unsub or incoming_bounce) and new.get("emails"):
+        campaign.add_suppression(new["emails"])
+
+    supp = campaign.suppressed() if campaign is not None else set()
     lid = new.get("id") or make_id(new)
     for r in rows:
         if r["id"] == lid or (new.get("domain") and r.get("domain") == new["domain"]):
-            return r["id"], ("merged" if merge_lead(r, new, overwrite) else "unchanged")
+            # If the incoming unsubscribed row had no email column, suppress existing lead's emails
+            if campaign is not None and (incoming_unsub or incoming_bounce) and not new.get("emails") and r.get("emails"):
+                campaign.add_suppression(r["emails"])
+                supp = campaign.suppressed()
+            return r["id"], ("merged" if merge_lead(r, new, overwrite, suppressed=supp) else "unchanged")
+
     row = {k: "" for k in FIELDS}
     row.update(new)
     row["id"] = lid
     row["status"] = row.get("status") or "new"
+    # If all emails on a brand-new row are already in suppression.txt, enforce unsubscribed status
+    row_emails = split_list(row.get("emails", ""))
+    if row_emails and supp and all(is_suppressed(e, supp) for e in row_emails):
+        if row["status"] in ("new", "enriched", "scored", "drafted"):
+            row["status"] = "unsubscribed"
     row["verified"] = row.get("verified") or "no"
     row["created_at"] = row["updated_at"] = now()
     rows.append(row)

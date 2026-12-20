@@ -47,7 +47,7 @@ def run_bat(bat: Path, *args: str, env: dict | None = None, timeout: int = 45) -
 def run_cmd(cmd: list[str] | str, cwd: Path | None = None, env: dict | None = None, timeout: int = 45) -> subprocess.CompletedProcess:
     try:
         return subprocess.run(
-            cmd, cwd=str(cwd) if cwd else None, env=env,
+            cmd, cwd=str(cwd) if cwd else None, env=env, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
         )
     except subprocess.TimeoutExpired as e:

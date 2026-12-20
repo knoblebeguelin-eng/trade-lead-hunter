@@ -29,7 +29,8 @@ from email.utils import formataddr, formatdate, make_msgid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import Campaign, int_range, is_suppressed, now, today  # noqa: E402
+from _common import (DEMO_MARKER, Campaign, int_range, is_suppressed,  # noqa: E402
+                     normalize_status, now, split_list, today)
 from verify_emails import check_syntax_and_policy  # noqa: E402
 
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,24}$")
@@ -137,15 +138,28 @@ def load_verified_map(c: Campaign) -> dict:
         return {}
 
 
+def load_replies_map(c: Campaign) -> dict[str, dict]:
+    if not c.replies_csv.exists():
+        return {}
+    try:
+        with open(c.replies_csv, newline="", encoding="utf-8-sig") as f:
+            return {r["reply_id"]: r for r in csv.DictReader(f) if r.get("reply_id")}
+    except Exception:
+        return {}
+
+
 def is_reply_draft(meta: dict) -> bool:
     return (meta.get("kind") or "cold").strip().lower() == "reply"
 
 
 def validate(
     path: Path, meta: dict, body: str, leads: dict, log: list[dict], suppressed: set,
-    verified_map: dict | None = None,
+    verified_map: dict | None = None, replies_map: dict[str, dict] | None = None,
+    is_demo: bool = False,
 ) -> tuple[list, list]:
     errors, warnings = [], []
+    if is_demo:
+        errors.append("demo project is preview-only (sending is disabled)")
     kind = (meta.get("kind") or "cold").strip().lower()
     if kind not in ("cold", "reply"):
         errors.append(f"invalid draft kind '{kind}' (allowed: cold, reply)")
@@ -162,8 +176,11 @@ def validate(
         if any(local.startswith(b) for b in BLOCKED_LOCAL) or pol["reason"] == "blocked_role":
             errors.append(f"address type should not be cold-emailed: {to}")
         elif pol["status"] == "invalid":
-            sug = f" (did you mean {pol['suggestion']}?)" if pol.get("suggestion") else ""
-            errors.append(f"email verification failed ({pol['reason']}): {to}{sug}")
+            if is_demo and pol["reason"] == "placeholder_domain":
+                warnings.append(f"demo placeholder domain (.example): {to}")
+            else:
+                sug = f" (did you mean {pol['suggestion']}?)" if pol.get("suggestion") else ""
+                errors.append(f"email verification failed ({pol['reason']}): {to}{sug}")
         elif verified_map and to.lower() in verified_map:
             vr = verified_map[to.lower()]
             if vr.get("status") == "invalid":
@@ -178,16 +195,46 @@ def validate(
     if meta.get("lead_id") and not lead:
         warnings.append(f"lead_id '{meta['lead_id']}' not found in leads.csv")
 
-    # Never allow cold outreach, follow-up, OR manual reply to bypass unsubscribed / bounced / skip
-    if lead and lead["status"] in ("unsubscribed", "bounced", "skip"):
-        errors.append(f"lead status is '{lead['status']}'")
+    lead_st = ""
+    lead_st_known = True
+    if lead and lead.get("status"):
+        lead_st, lead_st_known = normalize_status(lead["status"])
+
+    # Never allow cold outreach, follow-up, OR manual reply to bypass unsubscribed / bounced / skip / unknown status
+    if lead and not lead_st_known:
+        errors.append(f"lead has unrecognized status '{lead['status']}' (paused until reviewed)")
+    elif lead and lead_st in ("unsubscribed", "bounced", "skip"):
+        errors.append(f"lead status is '{lead_st}'")
     elif is_reply:
-        has_link = bool(meta.get("reply_to_id") or meta.get("in_reply_to"))
-        if not has_link and (not lead or lead["status"] not in ("replied", "meeting", "won")):
-            errors.append("manual reply draft must reference an incoming inquiry (reply_to_id or replied lead)")
+        rid = (meta.get("reply_to_id") or "").strip()
+        if replies_map is None:
+            replies_map = load_replies_map(Campaign(path.parent.parent))
+        if not rid:
+            errors.append("manual reply draft missing 'reply_to_id' linking to an inbox reply")
+        elif rid not in replies_map:
+            errors.append(f"reply_to_id '{rid}' not found in campaign inbox")
+        else:
+            orig = replies_map[rid]
+            if orig.get("lead_id") and meta.get("lead_id") and orig["lead_id"] != meta["lead_id"]:
+                errors.append(f"reply_to_id '{rid}' belongs to '{orig['lead_id']}', not '{meta['lead_id']}'")
+            orig_sender = (orig.get("from_email") or "").strip().lower()
+            referred = [e.lower() for e in split_list(orig.get("extracted_contacts", ""))]
+            to_low = to.lower()
+            if to_low:
+                if to_low == orig_sender:
+                    pass
+                elif to_low in referred:
+                    confirmed = (meta.get("confirmed_referral") or "").strip().lower() in ("1", "true", "yes")
+                    if not confirmed:
+                        errors.append(
+                            f"recipient {to} is a referred new contact (original sender: {orig_sender}); "
+                            f"confirm referral first (set confirmed_referral: yes)"
+                        )
+                else:
+                    errors.append(f"recipient {to} does not match original inquiry sender ({orig_sender})")
     else:
-        if lead and lead["status"] in ("replied", "meeting", "won"):
-            errors.append(f"lead status is '{lead['status']}'")
+        if lead and lead_st in ("replied", "meeting", "won"):
+            errors.append(f"lead status is '{lead_st}'")
         followup = int(meta.get("followup") or 0)
         prev = [r for r in log if r["to"].lower() == to.lower()]
         if prev and followup == 0:
@@ -276,12 +323,17 @@ def main():
 
     c = Campaign(a.campaign)
     c.require()
+    is_demo = (c.dir / DEMO_MARKER).exists()
+    print(f"Active campaign directory: {c.dir}")
+    if is_demo and (a.send or a.test_to):
+        sys.exit("示例项目（.demo_campaign）仅供预览体验，禁止连接邮箱发送邮件。请新建正式获客项目后再发信。")
     cfg = load_config(c)
     leads_rows = c.load()
     leads = {r["id"]: r for r in leads_rows}
     log = read_log(c)
     suppressed = c.suppressed()
     verified_map = load_verified_map(c)
+    replies_map = load_replies_map(c)
     drafts = sorted(p for p in c.drafts.glob("*.md"))
     if a.only:
         drafts = [p for p in drafts if p.stem in a.only or p.name in a.only]
@@ -290,6 +342,7 @@ def main():
         return
 
     valid = []
+    demo_previews = []
     seen_to: set[str] = set()
     considered = 0
     for p in drafts:
@@ -300,13 +353,15 @@ def main():
                 print(f"[SKIP ] {p.name:40} -> manual inquiry reply (excluded from batch cold queue; use --replies)")
             continue
         considered += 1
-        errs, warns = validate(p, meta, body, leads, log, suppressed, verified_map)
+        errs, warns = validate(p, meta, body, leads, log, suppressed, verified_map, replies_map, is_demo=is_demo)
         to_key = meta.get("to", "").lower()
         if to_key and to_key in seen_to:
             errs.append(f"another draft in this batch is already addressed to {meta['to']}")
         if not errs:
             seen_to.add(to_key)
-        tag = "ERROR" if errs else ("WARN " if warns else "OK   ")
+        tag = "DEMO " if (is_demo and len(errs) == 1 and "demo project is preview-only" in errs[0]) else (
+            "ERROR" if errs else ("WARN " if warns else "OK   ")
+        )
         print(f"[{tag}] {p.name:40} -> {meta.get('to', '?'):35} | {meta.get('subject', '')[:60]}")
         for e in errs:
             print(f"         x {e}")
@@ -314,6 +369,8 @@ def main():
             print(f"         ! {w}")
         if not errs:
             valid.append((p, meta, body))
+        elif is_demo:
+            demo_previews.append((p, meta, body))
 
     sent_today = sum(1 for r in log if r["date"] == today())
     cap_left = max(0, int(cfg["daily_cap"]) - sent_today)
@@ -335,7 +392,7 @@ def main():
 
     if not a.send:
         preview_cfg = cfg if cfg.get("from_email") else dict(cfg, from_email="you@example.com")
-        for p, meta, body in valid[: a.show]:
+        for p, meta, body in (valid or demo_previews)[: a.show]:
             msg = build_message(preview_cfg, meta, body)
             print("\n" + "=" * 70)
             for h in ("From", "To", "Subject", "Reply-To", "List-Unsubscribe"):

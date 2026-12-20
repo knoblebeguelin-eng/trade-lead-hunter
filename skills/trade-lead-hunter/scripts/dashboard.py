@@ -31,9 +31,13 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import (EMAIL_CHECKS, FIELDS, REPLY_INTENTS, SKILL_DIR, STATUSES,  # noqa: E402
-                     Campaign, get_data_root, int_range, load_app_config, now,
-                     register_recent_root, set_data_root, slug, split_list, upsert)
+from _common import (DEMO_MARKER, EMAIL_CHECKS, FIELDS, MIGRATED_MARKER,  # noqa: E402
+                     REPLY_INTENTS, SKILL_DIR, STATUSES, Campaign,
+                     get_data_root, get_migration_target, int_range,
+                     is_suppressed, load_app_config, normalize_grade,
+                     normalize_score, normalize_status, now, record_migration,
+                     register_recent_root, safe_score_float, set_data_root,
+                     slug, split_list, upsert)
 import inbox as inbox_mod  # noqa: E402
 import leads as leads_mod  # noqa: E402
 import send as send_mod  # noqa: E402
@@ -45,7 +49,6 @@ DRAFT_RE = re.compile(r"^[\w\-.@]{1,120}\.md$", re.UNICODE)
 REPLY_ID_RE = re.compile(r"^[\w\-.@]{1,140}$", re.UNICODE)
 EDITABLE = [f for f in FIELDS if f not in ("id", "domain", "created_at", "updated_at")]
 DEMO_NAME = "示例项目-虚构海外买家（可一键清除）"
-DEMO_MARKER = ".demo_campaign"
 LOCK = threading.Lock()
 
 
@@ -84,7 +87,7 @@ def discover_other_roots(active_root: Path) -> list[dict]:
         if key in seen or not r.exists() or not r.is_dir():
             continue
         seen.add(key)
-        cs = campaigns(r)
+        cs = [n for n in campaigns(r) if get_migration_target(r / n) != (active_resolved / n)]
         if cs:
             out.append({"path": str(r), "campaigns": cs})
     return out
@@ -128,12 +131,16 @@ def drafts_info(c: Campaign) -> list[dict]:
     log = send_mod.read_log(c)
     suppressed = c.suppressed()
     verified_map = send_mod.load_verified_map(c)
+    replies_map = send_mod.load_replies_map(c)
+    is_demo = (c.dir / DEMO_MARKER).exists()
     out = []
     seen_by_kind: dict[str, set[str]] = {"cold": set(), "reply": set()}
     for p in sorted(c.drafts.glob("*.md")):
         meta, body = send_mod.parse_draft(p)
         kind = "reply" if send_mod.is_reply_draft(meta) else "cold"
-        errs, warns = send_mod.validate(p, meta, body, leads, log, suppressed, verified_map)
+        errs, warns = send_mod.validate(
+            p, meta, body, leads, log, suppressed, verified_map, replies_map, is_demo=is_demo,
+        )
         to = meta.get("to", "").lower()
         if to and to in seen_by_kind[kind]:
             errs.append(f"本批次中已有另一封草稿发给 {meta['to']}")
@@ -143,7 +150,7 @@ def drafts_info(c: Campaign) -> list[dict]:
             "name": p.name, "kind": kind, "to": meta.get("to", ""),
             "subject": meta.get("subject", ""), "lead_id": meta.get("lead_id", ""),
             "followup": meta.get("followup", "0"), "reply_to_id": meta.get("reply_to_id", ""),
-            "in_reply_to": meta.get("in_reply_to", ""),
+            "in_reply_to": meta.get("in_reply_to", ""), "is_demo": is_demo,
             "errors": errs, "warnings": warns, "words": len(re.findall(r"\w+", body)),
         })
     return out
@@ -153,22 +160,25 @@ def _validate_field(k: str, v: str) -> str:
     if k not in EDITABLE:
         raise ApiError(400, f"字段不可编辑: {k}")
     v = str(v).strip()
-    if k == "status" and v not in STATUSES:
-        raise ApiError(400, f"状态无效: {v}")
+    if k == "status":
+        st_c, st_ok = normalize_status(v)
+        if not st_ok or not st_c:
+            raise ApiError(400, f"状态无效: {v}")
+        return st_c
     if k == "email_check" and v not in EMAIL_CHECKS:
         raise ApiError(400, f"邮箱验证状态无效: {v}")
     if k == "reply_intent" and v not in REPLY_INTENTS:
         raise ApiError(400, f"回信意向无效: {v}")
     if k == "grade":
-        v = v.upper()
-        if v not in ("", "A", "B", "C", "D"):
+        gr_c, gr_ok = normalize_grade(v)
+        if not gr_ok:
             raise ApiError(400, "分级只能是 A/B/C/D 或留空")
+        return gr_c
     if k == "score" and v:
-        try:
-            if not 0 <= float(v) <= 100:
-                raise ValueError
-        except ValueError:
+        sc_c, sc_ok = normalize_score(v)
+        if not sc_ok:
             raise ApiError(400, "分数必须是 0-100 的数字")
+        return sc_c
     return v
 
 
@@ -216,47 +226,46 @@ def filter_leads_for_query(rows: list[dict], q: dict) -> list[dict]:
     if sort_k in FIELDS:
         rev = (q.get("sort_d") or "-1") == "-1"
         if sort_k == "score":
-            out.sort(key=lambda r: float(r.get("score") or -1), reverse=rev)
+            out.sort(key=lambda r: safe_score_float(r.get("score", ""), -1.0), reverse=rev)
         else:
             out.sort(key=lambda r: r.get(sort_k) or "", reverse=rev)
     return out
 
 
-def seed_demo_campaign(root: Path) -> str:
-    """Create a clearly marked fictional demo campaign so first-time users can practice safely."""
-    c = Campaign(root / DEMO_NAME)
+def _write_demo_contents(c: Campaign) -> None:
+    """Populate a demo campaign folder using RFC 2606 .example domains (preview-only)."""
     c.ensure()
     (c.dir / DEMO_MARKER).write_text("fictional demo campaign - safe to delete\n", encoding="utf-8")
     c.profile.write_text(
         "# [虚构演示项目] 商用 LED 面板灯 · 欧洲批发商开发\n\n"
-        "> 说明：本项目所有公司、域名与来信均为虚构示例数据（.example 保留域名），仅供熟悉界面操作，可随时点击顶部按钮一键清除。\n\n"
+        "> 说明：本项目所有公司、.example 域名与来信均为虚构示例数据，仅允许本地预览体验，禁止实际发信，可随时一键清除或重置。\n\n"
         "## 产品\n- 品类：UGR<19 防眩光商用 LED 面板灯（600x600 / 620x620mm）\n"
         "- 认证：CE / ENEC / RoHS，起订量 300 片，交期 25 天\n",
         encoding="utf-8",
     )
     ts = now()
     demo_rows = [
-        {"id": "northwind-light.example.de", "company": "[示例] Northwind Lighting Demo GmbH",
-         "website": "https://northwind-light.example.de", "domain": "northwind-light.example.de",
+        {"id": "northwind-light.example", "company": "[示例] Northwind Lighting Demo GmbH",
+         "website": "https://northwind-light.example", "domain": "northwind-light.example",
          "country": "Germany", "city": "Munich", "category": "importer / wholesaler",
-         "emails": "purchasing@northwind-light.example.de", "email_check": "valid",
-         "email_check_detail": "purchasing@northwind-light.example.de:valid(企业域名具备MX收信配置)",
+         "emails": "purchasing@northwind-light.example", "email_check": "valid",
+         "email_check_detail": "purchasing@northwind-light.example:demo(.example 演示地址)",
          "phones": "+49 89 0000100", "source": "web_search", "verified": "site",
          "score": "86", "grade": "A", "status": "replied",
          "score_reason": "[示例] 德国商用照明批发商，采购亚洲 OEM 面板灯",
          "hook": "刚发布 2026 办公照明改造目录"},
-        {"id": "contoso-led.example.pl", "company": "[示例] Contoso LED Hurtownia Sp. z o.o.",
-         "website": "https://contoso-led.example.pl", "domain": "contoso-led.example.pl",
+        {"id": "contoso-led.example", "company": "[示例] Contoso LED Hurtownia Sp. z o.o.",
+         "website": "https://contoso-led.example", "domain": "contoso-led.example",
          "country": "Poland", "city": "Warsaw", "category": "distributor",
-         "emails": "info@contoso-led.example.pl", "email_check": "valid",
+         "emails": "info@contoso-led.example", "email_check": "valid",
          "phones": "+48 22 0000200", "source": "google_maps", "verified": "site",
          "score": "78", "grade": "B", "status": "drafted",
          "score_reason": "[示例] 波兰区域分销商，有 2 家线下展厅",
          "hook": "展厅主推 600x600 商业工程灯具"},
-        {"id": "fabrikam-oem.example.de", "company": "[示例] Fabrikam Leuchtenwerk (同行工厂排除演示)",
-         "website": "https://fabrikam-oem.example.de", "domain": "fabrikam-oem.example.de",
+        {"id": "fabrikam-oem.example", "company": "[示例] Fabrikam Leuchtenwerk (同行工厂排除演示)",
+         "website": "https://fabrikam-oem.example", "domain": "fabrikam-oem.example",
          "country": "Germany", "city": "Cologne", "category": "manufacturer",
-         "emails": "info@fabrikam-oem.example.de", "source": "web_search", "verified": "site",
+         "emails": "info@fabrikam-oem.example", "source": "web_search", "verified": "site",
          "score": "28", "grade": "D", "status": "skip",
          "score_reason": "[示例] 自有灯具生产工厂（同行竞争对手，自动排除）"},
     ]
@@ -267,8 +276,10 @@ def seed_demo_campaign(root: Path) -> str:
         r["created_at"] = r["updated_at"] = ts
         rows.append(r)
     c.save(rows)
-    (c.drafts / "contoso-led.example.pl.md").write_text(
-        "---\nto: info@contoso-led.example.pl\nlead_id: contoso-led.example.pl\n"
+    for p in c.drafts.glob("*.md"):
+        p.unlink()
+    (c.drafts / "contoso-led.example.md").write_text(
+        "---\nto: info@contoso-led.example\nlead_id: contoso-led.example\n"
         "subject: [Demo] UGR<19 600x600 LED panels for Contoso LED showroom\nfollowup: 0\n---\n"
         "Hi Contoso LED team,\n\n"
         "I noticed your Warsaw showroom focuses on 600x600 commercial ceiling fixtures for office contractors.\n\n"
@@ -277,15 +288,35 @@ def seed_demo_campaign(root: Path) -> str:
         "Best regards,\nDemo Exporter\n",
         encoding="utf-8",
     )
+    if c.replies_csv.exists():
+        c.replies_csv.unlink()
+    if c.replies_dir.exists():
+        shutil.rmtree(c.replies_dir)
     m = email.message.EmailMessage()
-    m["From"] = "Markus Demo <purchasing@northwind-light.example.de>"
+    m["From"] = "Markus Demo <purchasing@northwind-light.example>"
     m["To"] = "sales@demo-exporter.example"
     m["Subject"] = "Re: [Demo] 620x620 LED panels"
     m["Date"] = "Sat, 19 Dec 2026 11:00:00 +0100"
-    m["Message-ID"] = "<demo-reply-1@northwind-light.example.de>"
+    m["Message-ID"] = "<demo-reply-1@northwind-light.example>"
     m.set_content("Hello,\n[虚构询盘演示] Please send your FOB price list and MOQ for 620x620mm UGR<19 panels.\nThanks, Markus")
     inbox_mod.process_messages(c, [m.as_bytes()], self_email="sales@demo-exporter.example")
-    return DEMO_NAME
+
+
+def ensure_or_open_demo_campaign(root: Path) -> tuple[str, bool]:
+    """Open existing demo campaign without overwriting; if same-named real project exists, pick a new folder."""
+    root.mkdir(parents=True, exist_ok=True)
+    for existing in campaigns(root):
+        if (root / existing / DEMO_MARKER).exists():
+            return existing, True  # Already exists: just open it, NEVER overwrite user edits!
+
+    target_name = DEMO_NAME
+    idx = 2
+    while (root / target_name).exists():
+        # A non-demo folder with this name exists! Never overwrite or mark it as demo.
+        target_name = f"{DEMO_NAME}-{idx}"
+        idx += 1
+    _write_demo_contents(Campaign(root / target_name))
+    return target_name, False
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -375,7 +406,13 @@ class Handler(BaseHTTPRequestHandler):
         return stats(get_campaign(self.root, q.get("c")))
 
     def get_api_leads(self, q):
-        return get_campaign(self.root, q.get("c")).load()
+        c = get_campaign(self.root, q.get("c"))
+        supp = c.suppressed()
+        rows = c.load()
+        for r in rows:
+            addrs = split_list(r.get("emails", ""))
+            r["_blocked_emails"] = ";".join(e for e in addrs if is_suppressed(e, supp))
+        return rows
 
     def get_api_page(self, q):
         c = get_campaign(self.root, q.get("c"))
@@ -451,13 +488,22 @@ class Handler(BaseHTTPRequestHandler):
         if not src.exists() or not src.is_dir():
             raise ApiError(404, f"目录不存在: {src}")
         self.root.mkdir(parents=True, exist_ok=True)
-        imported = []
+        imported, skipped = [], []
         for name in campaigns(src):
+            src_camp = src / name
             dest = self.root / name
-            if not dest.exists():
-                shutil.copytree(src / name, dest)
+            if dest.exists():
+                if get_migration_target(src_camp) == dest.resolve():
+                    continue  # already migrated earlier
+                skipped.append({
+                    "name": name, "source": str(src_camp), "target": str(dest.resolve()),
+                    "reason": "当前统一数据目录下已存在同名项目，为防覆盖已跳过（保留两处原文件）",
+                })
+            else:
+                shutil.copytree(src_camp, dest)
+                record_migration(src_camp, dest)
                 imported.append(name)
-        return {"ok": True, "imported": imported, "campaigns": campaigns(self.root)}
+        return {"ok": True, "imported": imported, "skipped": skipped, "campaigns": campaigns(self.root)}
 
     def post_api_root_open(self, q):
         camp = str(self.body_json().get("campaign") or "").strip()
@@ -475,8 +521,25 @@ class Handler(BaseHTTPRequestHandler):
         return {"ok": True, "opened": str(target)}
 
     def post_api_demo_create(self, q):
-        name = seed_demo_campaign(self.root)
-        return {"ok": True, "name": name, "campaigns": campaigns(self.root)}
+        name, already_existed = ensure_or_open_demo_campaign(self.root)
+        return {"ok": True, "name": name, "already_existed": already_existed,
+                "campaigns": campaigns(self.root)}
+
+    def post_api_demo_reset(self, q):
+        body = self.body_json()
+        name = str(body.get("name") or DEMO_NAME).strip()
+        c = get_campaign(self.root, name)
+        if not (c.dir / DEMO_MARKER).exists():
+            raise ApiError(400, "仅允许重置带有示例标记的演示项目")
+        counts = {
+            "leads": len(c.load()),
+            "drafts": len(list(c.drafts.glob("*.md"))) if c.drafts.exists() else 0,
+            "replies": len(inbox_mod.load_replies(c)),
+        }
+        if not body.get("confirm"):
+            return {"ok": False, "needs_confirm": True, "counts": counts}
+        _write_demo_contents(c)
+        return {"ok": True, "name": name, "overwritten": counts}
 
     def post_api_demo_delete(self, q):
         name = str(self.body_json().get("name") or DEMO_NAME).strip()
@@ -527,7 +590,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "请至少填写公司名称或官网网址")
         rec.setdefault("source", "manual")
         rows = c.load()
-        lid, res = upsert(rows, rec, overwrite=True)
+        lid, res = upsert(rows, rec, overwrite=True, campaign=c)
         c.save(rows)
         row = next(r for r in rows if r["id"] == lid)
         return {"ok": True, "id": lid, "result": res, "lead": row}
@@ -579,7 +642,7 @@ class Handler(BaseHTTPRequestHandler):
 
         rows = c.load()
         st = leads_mod.import_parsed_records(
-            rows, parsed, default_source=default_source, default_country=default_country,
+            rows, parsed, default_source=default_source, default_country=default_country, campaign=c,
         )
         c.save(rows)
         st["total"] = len(rows)
@@ -645,12 +708,45 @@ class Handler(BaseHTTPRequestHandler):
 
         rows = c.load()
         lead = next((r for r in rows if r["id"] == lead_id), None) if lead_id else None
-        if lead and lead.get("status") in ("unsubscribed", "bounced"):
-            raise ApiError(400, f"该客户状态为“{lead['status']}”，受退订/退信保护，不能创建发信草稿")
+        lead_st = normalize_status(lead.get("status", ""))[0] if lead else ""
+        if lead and lead_st in ("unsubscribed", "bounced"):
+            raise ApiError(400, f"该客户状态为“{lead_st}”，受退订/退信保护，不能创建发信草稿")
         if not to and lead and lead.get("emails"):
-            to = split_list(lead["emails"])[0]
+            # Pick first non-suppressed email if multi-contact company
+            supp_set = c.suppressed()
+            active = [e for e in split_list(lead["emails"]) if not is_suppressed(e, supp_set)]
+            to = active[0] if active else split_list(lead["emails"])[0]
         if to and send_mod.is_suppressed(to, c.suppressed()):
             raise ApiError(400, f"收件邮箱 {to} 已在退订/黑名单中，不能创建发信草稿")
+
+        confirmed_referral = bool(data.get("confirmed_referral"))
+        if kind == "reply":
+            replies_map = send_mod.load_replies_map(c)
+            if not reply_to_id or reply_to_id not in replies_map:
+                raise ApiError(400, f"无法创建人工回复草稿：收件箱中不存在原信记录 ({reply_to_id or '未指定'})")
+            orig = replies_map[reply_to_id]
+            if not lead_id and orig.get("lead_id"):
+                lead_id = orig["lead_id"]
+            if orig.get("lead_id") and lead_id and orig["lead_id"] != lead_id:
+                raise ApiError(400, f"原信记录属于客户 {orig['lead_id']}，与 {lead_id} 不一致")
+            orig_sender = (orig.get("from_email") or "").strip().lower()
+            referred = [e.lower() for e in split_list(orig.get("extracted_contacts", ""))]
+            if not to:
+                to = orig_sender
+            if send_mod.is_suppressed(to, c.suppressed()):
+                raise ApiError(400, f"收件邮箱 {to} 已在退订/黑名单中，不能创建发信草稿")
+            if to.lower() == orig_sender:
+                pass
+            elif to.lower() in referred:
+                if not confirmed_referral:
+                    raise ApiError(
+                        400,
+                        f"收件人 {to} 是原发件人 ({orig_sender}) 转交的新联系人，请先确认转交关系 (confirmed_referral)",
+                    )
+            else:
+                raise ApiError(400, f"收件人 {to} 与原询盘发件人 ({orig_sender}) 不一致")
+            if not in_reply_to and orig.get("message_id"):
+                in_reply_to = orig["message_id"]
 
         prefix = "reply_" if kind == "reply" else ""
         default_stem = prefix + (lead_id or slug(to.split("@")[0] if to else "draft"))
@@ -676,6 +772,8 @@ class Handler(BaseHTTPRequestHandler):
                 headers.append(f"reply_to_id: {reply_to_id}")
             if in_reply_to:
                 headers.append(f"in_reply_to: {in_reply_to}")
+            if confirmed_referral:
+                headers.append("confirmed_referral: yes")
         else:
             headers.append(f"followup: {followup}")
 
@@ -716,6 +814,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def post_api_inbox_fetch(self, q):
         c = get_campaign(self.root, q.get("c"))
+        if (c.dir / DEMO_MARKER).exists():
+            raise ApiError(400, "示例项目仅供本地预览体验，禁止连接真实 IMAP 邮箱")
         data = self.body_json()
         days = max(1, min(365, int(data.get("days") or 30)))
         max_msgs = max(1, min(1000, int(data.get("max") or 150)))
@@ -752,12 +852,12 @@ class Handler(BaseHTTPRequestHandler):
         if not re.match(r"^(@?[a-z0-9.\-]+\.[a-z]{2,24}|[^@\s]+@[a-z0-9.\-]+\.[a-z]{2,24})$", item):
             raise ApiError(400, "请输入邮箱或 @域名")
         c.add_suppression(item)
-        rows = c.load()
-        for r in rows:
-            if item in r["emails"].lower() and r["status"] not in ("bounced", "unsubscribed"):
-                r["status"], r["updated_at"] = "unsubscribed", now()
-        c.save(rows)
+        leads_mod.backfill_suppression(c)
         return {"ok": True}
+
+    def post_api_suppression_sync(self, q):
+        c = get_campaign(self.root, q.get("c"))
+        return leads_mod.backfill_suppression(c)
 
     def post_api_unsuppress(self, q):
         c = get_campaign(self.root, q.get("c"))
